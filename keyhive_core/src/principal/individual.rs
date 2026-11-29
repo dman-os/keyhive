@@ -117,7 +117,17 @@ impl IndividualState {
     }
 
     pub fn contact_card(&self) -> ContactCard {
-        let op = self.prekey_state.ops().0.iter().next().unwrap().1;
+        // The op with the least digest, not the map's first: the map's iteration order is
+        // seeded per process, so two replicas (or two runs) holding the same ops would hand out
+        // different cards.
+        let op = self
+            .prekey_state
+            .ops()
+            .0
+            .iter()
+            .min_by_key(|(digest, _)| **digest)
+            .unwrap()
+            .1;
         ContactCard::from(Arc::unwrap_or_clone(op.clone()))
     }
 
