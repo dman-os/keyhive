@@ -525,6 +525,26 @@ mod tests {
         }
     }
 
+    /// A contact card is a function of the prekey ops held, not of the order the ops arrived in
+    /// or of the process's hash seed: replicas (and reruns) holding the same ops hand out one card.
+    #[test]
+    fn replicas_with_the_same_prekey_ops_hand_out_the_same_contact_card() {
+        let signer = MemorySigner::generate(&mut rand::thread_rng());
+        let ops: Vec<KeyOp> = (0..12).map(|_| add(&signer, key())).collect();
+        let build = |order: Vec<usize>| {
+            let mut ops = order.into_iter().map(|i| ops[i].clone());
+            let mut individual = IndividualState::new(ops.next().expect("nonempty"));
+            for op in ops {
+                individual.receive_prekey_op(op).expect("same issuer");
+            }
+            individual
+        };
+        let first = build((0..12).collect()).contact_card();
+        for _ in 0..16 {
+            assert_eq!(first, build((0..12).rev().collect()).contact_card());
+        }
+    }
+
     /// Different documents spread across the prekeys.
     #[test]
     fn documents_spread_across_prekeys() {
