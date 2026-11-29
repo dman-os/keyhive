@@ -101,6 +101,8 @@ It names the revocation rather than the revoked delegation. The revoked delegati
 2. _No semantics, ever._ Evaluation ignores `citation` entirely. It is not supersession, not ordering, not a causal claim anyone verifies, and it does not cancel or un-apply the revocation it names. Issuer-supplied predecessors must never carry trust, or backdating-by-omission returns.
 3. _Anything goes._ A bogus `citation` value, or one naming a certificate the replica doesn't hold, is harmless; it only perturbs the hash. When several revocations name the same delegation, any of them serves.
 
+Healing is not limited to an identical re-issue. A layer above that orders episodes by hash links (`citation` names a revocation, a revocation names the delegation it revokes) needs every revocation that reached the member answered, whoever granted again and at whatever power. A grant therefore issues one delegation for each such revocation it holds that no delegation to the member cites yet, since a delegation has one slot and delegations that differ only by `citation` are distinct edges (above); with no such revocation it issues one uncited delegation. An Admin's revocation names every delegation to the member, so an author cut through two delegations is cut by two revocations and healed by two delegations. Evaluation still ignores all of it.
+
 A random nonce would fail open where `citation` fails closed ([alternatives](alternatives.md#a-random-nonce-instead-of-citation)).
 
 ### Power Levels

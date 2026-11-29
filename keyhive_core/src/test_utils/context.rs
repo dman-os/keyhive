@@ -384,7 +384,13 @@ pub trait AddMemberUpdateExt {
 
 impl AddMemberUpdateExt for AddMemberUpdate {
     fn summary(&self) -> DelegationSummary {
-        DelegationSummary::new(self.delegation.issuer(), self.delegation.payload())
+        let [delegation] = self.delegations.as_slice() else {
+            panic!(
+                "summary() is for a grant that cites no revocation, which is one delegation; this one made {}",
+                self.delegations.len()
+            );
+        };
+        DelegationSummary::new(delegation.issuer(), delegation.payload())
     }
 }
 

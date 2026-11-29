@@ -1832,7 +1832,9 @@ where
 
     /// Delegate `to_add` `can` access to each of `resources`, inserting the
     /// delegations as one batch. The delegations are returned in the order of
-    /// `resources`.
+    /// `resources`; a resource contributes one delegation for each revocation
+    /// of `to_add`'s earlier access that it cites (see [`Self::add_member`]),
+    /// or one uncited delegation if there is none.
     ///
     /// This is cheaper than calling [`Self::add_member`] once per resource.
     /// The batch is inserted and reconciled once, so the readers of the local
@@ -1854,9 +1856,10 @@ where
         let mut delegations = Vec::with_capacity(resources.len());
         let mut batch = Vec::with_capacity(resources.len());
         for &resource in resources {
-            let delegation = self.sign_delegation(to_add, resource, can).await?;
-            batch.push(VerifiedCertificate::Delegation(delegation.dupe()));
-            delegations.push(delegation);
+            for delegation in self.sign_delegations(to_add, resource, can).await? {
+                batch.push(VerifiedCertificate::Delegation(delegation.dupe()));
+                delegations.push(delegation);
+            }
         }
         let cgka_ops = self
             .insert_and_reconcile::<AddMemberError<K::Error>>(
@@ -1875,6 +1878,17 @@ where
 
     /// Delegate `to_add` `can` access to `resource`.
     ///
+    /// A first grant is one uncited delegation. When revocations already
+    /// reach `to_add` over `resource` (they revoke a delegation to it, from
+    /// any issuer at any power) the grant is one delegation for each of them
+    /// that no delegation to `to_add` cites yet, each citing its revocation:
+    /// a delegation has one `citation` slot, and delegations that differ only
+    /// by citation are distinct edges. The content layer reads a cited
+    /// revocation as superseded, so a revocation left uncited would still
+    /// judge `to_add`'s writes under the new grant. The cost is that many
+    /// certificates in one batch, and only revocations this replica holds are
+    /// cited.
+    ///
     /// Returns an error if we have never heard of `to_add` or `resource`, or
     /// cannot grant `can` on it.
     pub async fn add_member(
@@ -1889,29 +1903,35 @@ where
         if !self.has_agent(to_add).await? {
             return Err(NotFound::new(to_add).into());
         }
-        let delegation = self.sign_delegation(to_add, resource, can).await?;
+        let delegations = self.sign_delegations(to_add, resource, can).await?;
+        let batch: Vec<_> = delegations
+            .iter()
+            .map(|delegation| VerifiedCertificate::Delegation(delegation.dupe()))
+            .collect();
 
         let cgka_ops = self
-            .insert_and_reconcile::<AddMemberError<K::Error>>(
-                &[VerifiedCertificate::Delegation(delegation.dupe())],
-                &[Identifier::from(resource)],
-            )
+            .insert_and_reconcile::<AddMemberError<K::Error>>(&batch, &[Identifier::from(resource)])
             .await?;
 
         Ok(AddMemberUpdate {
-            delegation,
+            delegations,
             cgka_ops,
         })
     }
 
-    /// Sign a delegation of `can` on `resource` to `to_add`, after checking
-    /// that `resource` is known and that we hold at least `can` on it.
-    async fn sign_delegation(
+    /// Sign the delegations of `can` on `resource` to `to_add`, after checking
+    /// that `resource` is known and that we hold at least `can` on it: one
+    /// citing each revocation of a delegation to `to_add` over `resource`
+    /// that no delegation to it cites yet, or, with none, one that
+    /// [`Self::unrevoked`] keeps clear of every revocation. A revocation
+    /// already cited by a delegation to `to_add` was healed past, so the
+    /// count tracks the revocations not yet answered, not the history.
+    async fn sign_delegations(
         &self,
         to_add: Identifier,
         resource: MemberedId,
         can: Power,
-    ) -> Result<Arc<Verified<Delegation>>, AddMemberError<K::Error>> {
+    ) -> Result<Vec<Arc<Verified<Delegation>>>, AddMemberError<K::Error>> {
         self.ensure_known::<AddMemberError<K::Error>>(resource)
             .await?;
         let issuer = Identifier::from(self.id());
@@ -1926,9 +1946,43 @@ where
         if can > held {
             return Err(AddMemberError::Escalation { wanted: can, held });
         }
-        let certificate = Delegation::new(to_add, subject, can);
-        let certificate = self.unrevoked(issuer, certificate).await?;
-        Ok(Arc::new(self.sign_certificate(&certificate).await?))
+        let earlier = self
+            .keyline()
+            .delegations_to(subject, to_add)
+            .await
+            .map_err(KeylineStorageError::new)?
+            .value;
+        let mut unanswered = BTreeSet::new();
+        for digest in earlier.keys() {
+            unanswered.extend(
+                self.keyline()
+                    .revocations_of(*digest)
+                    .await
+                    .map_err(KeylineStorageError::new)?
+                    .value,
+            );
+        }
+        for (_, delegation) in earlier.values() {
+            if let Some(citation) = delegation.citation {
+                unanswered.remove(&citation);
+            }
+        }
+        let certificates = if unanswered.is_empty() {
+            vec![
+                self.unrevoked(issuer, Delegation::new(to_add, subject, can))
+                    .await?,
+            ]
+        } else {
+            unanswered
+                .into_iter()
+                .map(|revocation| Delegation::new(to_add, subject, can).reissue(revocation))
+                .collect()
+        };
+        let mut signed = Vec::with_capacity(certificates.len());
+        for certificate in &certificates {
+            signed.push(Arc::new(self.sign_certificate(certificate).await?));
+        }
+        Ok(signed)
     }
 
     /// Revoke `to_revoke`'s membership in `resource`.
@@ -5756,12 +5810,12 @@ mod tests {
 
         let relay = alice.add_member(bob_id, doc, Power::Relay).await?;
         let relay: VerifiedCertificate<ContentHeads<[u8; 32]>> =
-            VerifiedCertificate::Delegation(relay.delegation);
+            VerifiedCertificate::Delegation(relay.delegations[0].dupe());
         assert!(is_below_read_delegation(&relay));
 
         let read = alice.add_member(bob_id, doc, Power::Read).await?;
         let read: VerifiedCertificate<ContentHeads<[u8; 32]>> =
-            VerifiedCertificate::Delegation(read.delegation);
+            VerifiedCertificate::Delegation(read.delegations[0].dupe());
         assert!(!is_below_read_delegation(&read));
 
         let revoked = alice.revoke_member(bob_id, true, doc).await?;
@@ -5965,7 +6019,7 @@ mod tests {
         };
         let batch = |update: &AddMemberUpdate, stuck: &StaticEvent<[u8; 32]>| {
             vec![
-                StaticEvent::Delegated(update.delegation.signed().as_ref().clone()),
+                StaticEvent::Delegated(update.delegations[0].signed().as_ref().clone()),
                 stuck.clone(),
             ]
         };
@@ -6134,7 +6188,7 @@ mod tests {
             .collect();
         let revocation = VerifiedCertificate::Revocation(revoked.revocations()[0].dupe()).id();
         let grant =
-            VerifiedCertificate::<ContentHeads<[u8; 32]>>::Delegation(carols.delegation.dupe())
+            VerifiedCertificate::<ContentHeads<[u8; 32]>>::Delegation(carols.delegations[0].dupe())
                 .id();
         assert!(sent.contains(&revocation), "bob is sent his revocation");
         assert!(!sent.contains(&grant), "bob is not sent carol's grant");
@@ -7033,7 +7087,7 @@ mod tests {
             .unwrap();
         let dlg = keyhive.add_member(reader, doc, Power::Read).await.unwrap();
 
-        assert_eq!(dlg.delegation.payload().subject, doc.into());
+        assert_eq!(dlg.delegations[0].payload().subject, doc.into());
     }
 
     #[tokio::test]

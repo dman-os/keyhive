@@ -697,7 +697,9 @@ async fn a_revocation_by_someone_without_reach_is_inert() -> Result<()> {
     let bobs = alice
         .add_member(bob.id(), design_doc, Read)
         .await?
-        .delegation;
+        .delegations
+        .pop()
+        .expect("a first grant is one delegation");
 
     // Mallory has no standing over the document. Her revocation is admitted,
     // as every well-signed one is, and reaches no route.

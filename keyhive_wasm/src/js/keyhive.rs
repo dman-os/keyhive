@@ -384,11 +384,15 @@ impl JsKeyhive {
         to_add: &JsIdentifier,
         membered_id: &JsMemberedId,
         access: &JsPower,
-    ) -> Result<JsSignedDelegation, JsAddMemberError> {
+    ) -> Result<Vec<JsSignedDelegation>, JsAddMemberError> {
         init_span!("JsKeyhive::add_member");
         let res = self.0.add_member(to_add.0, membered_id.0, **access).await?;
 
-        Ok(JsSignedDelegation(res.delegation.signed().dupe()))
+        Ok(res
+            .delegations
+            .iter()
+            .map(|d| JsSignedDelegation(d.signed().dupe()))
+            .collect())
     }
 
     /// Delegate access over each of `membered` to `to_add`, as one batch.

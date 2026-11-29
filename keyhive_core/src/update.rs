@@ -12,8 +12,9 @@ use std::sync::Arc;
 /// What [`Keyhive::add_member`](crate::keyhive::Keyhive::add_member) produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddMemberUpdate {
-    /// The delegation granting the new member its power.
-    pub delegation: Arc<Verified<Delegation>>,
+    /// The delegations granting the member its power: one uncited delegation,
+    /// or, when revocations reach the member, one citing each of them.
+    pub delegations: Vec<Arc<Verified<Delegation>>>,
 
     /// The CGKA operations issued for each local document whose readers
     /// this write changed.
@@ -23,7 +24,8 @@ pub struct AddMemberUpdate {
 /// What [`Keyhive::add_member_to_each`](crate::keyhive::Keyhive::add_member_to_each) produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddMembersUpdate {
-    /// One delegation for each resource, in the order given.
+    /// The delegations for each resource, in the order given (see
+    /// [`AddMemberUpdate::delegations`]).
     pub delegations: Vec<Arc<Verified<Delegation>>>,
 
     /// The CGKA operations issued for each local document whose readers

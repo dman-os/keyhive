@@ -1,19 +1,22 @@
 //! Membership through groups: routes, attenuation along a chain, and who may
 //! extend or cut one, asked of Keyline through `Keyhive`.
 
+use future_form::Sendable;
 use keyhive_core::{
     content::heads::ContentHeads,
     principal::group::{id::GroupId, RevokeMemberError},
     test_utils::{make_simple_keyhive, Instance, TestContext, TestError, TestResult as Result},
+    update::AddMemberUpdate,
 };
-use keyhive_crypto::identifier::Identifier;
+use keyhive_crypto::{digest::Digest, identifier::Identifier};
 use keyline::{
     certificate::Certificate,
+    contract::Keyline,
     delegation::Delegation,
     power::Power::{self, Admin, Edit, Read},
-    revocation::Revocation,
+    revocation::{Revocation, RevocationId},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 async fn members(who: &Instance, group: GroupId) -> Result<BTreeMap<Identifier, Power>> {
     Ok(who.reachable_members(group).await?)
@@ -611,7 +614,9 @@ async fn adoption_reissues_a_clamped_delegation_at_its_clamped_level() -> Result
     let to_frank = eve
         .add_member(frank.id(), design_doc, Edit)
         .await?
-        .delegation;
+        .delegations
+        .pop()
+        .expect("a first grant is one delegation");
     ctx.sync_all_unsent().await?;
     let clamp = dan
         .sign_certificate(&Revocation::<ContentHeads<[u8; 32]>>::new(
@@ -629,6 +634,155 @@ async fn adoption_reissues_a_clamped_delegation_at_its_clamped_level() -> Result
     assert_eq!(
         alice.access_for_doc(frank.id(), design_doc).await?,
         Some(Read)
+    );
+    Ok(())
+}
+
+/// The revocations of every delegation `holder` has from `subject` to `audience`, and the
+/// citations on those delegations: what a re-grant has to answer, and what it answers.
+async fn revocations_and_citations(
+    holder: &Instance,
+    subject: impl Into<Identifier>,
+    audience: impl Into<Identifier>,
+) -> Result<(
+    BTreeSet<Digest<RevocationId>>,
+    BTreeSet<Digest<RevocationId>>,
+)> {
+    let delegations =
+        Keyline::<Sendable>::delegations_to(holder.keyline(), subject.into(), audience.into())
+            .await?
+            .value;
+    let mut revocations = BTreeSet::new();
+    for digest in delegations.keys() {
+        revocations.extend(
+            Keyline::<Sendable>::revocations_of(holder.keyline(), *digest)
+                .await?
+                .value,
+        );
+    }
+    let citations = delegations
+        .values()
+        .filter_map(|(_, delegation)| delegation.citation)
+        .collect();
+    Ok((revocations, citations))
+}
+
+fn cited(update: &AddMemberUpdate) -> BTreeSet<Option<Digest<RevocationId>>> {
+    update
+        .delegations
+        .iter()
+        .map(|delegation| delegation.payload().citation)
+        .collect()
+}
+
+/// A re-grant that is not an identical re-issue (another granter, another power) still cites
+/// the revocation that reached the member, so the content layer can tell the two episodes
+/// apart. Before, only a delegation byte-identical to the revoked one cited.
+#[tokio::test]
+async fn a_regrant_by_another_granter_at_another_power_cites_the_revocation() -> Result<()> {
+    let mut ctx = TestContext::new().await;
+    let alice = ctx.individual("alice").await?;
+    let bob = ctx.individual("bob").await?;
+    let carol = ctx.individual("carol").await?;
+    let g1 = ctx.group(&alice, "g1").await?;
+
+    alice.add_member(bob.id(), g1, Admin).await?;
+    let first = alice.add_member(carol.id(), g1, Read).await?;
+    assert_eq!(
+        cited(&first),
+        BTreeSet::from([None]),
+        "a first grant is one uncited delegation"
+    );
+    let cut = alice.revoke_member(carol.id(), false, g1).await?;
+    let [revocation] = cut.revocations() else {
+        panic!("alice revoked her one delegation to carol");
+    };
+    let revocation: Digest<RevocationId> = revocation.digest().coerce();
+    ctx.sync_all_unsent().await?;
+
+    let regrant = bob.add_member(carol.id(), g1, Edit).await?;
+    assert_eq!(cited(&regrant), BTreeSet::from([Some(revocation)]));
+    assert_eq!(
+        members(&bob, g1).await?.get(&carol.id().into()),
+        Some(&Edit)
+    );
+    Ok(())
+}
+
+/// An Admin's revocation names every delegation to the member, so a member held through two of
+/// them is cut by two revocations. The re-grant cites both, one delegation each, since a
+/// delegation has one `citation` slot; a second re-grant then answers only what is new.
+#[tokio::test]
+async fn a_regrant_cites_every_revocation_that_cut_the_member() -> Result<()> {
+    let mut ctx = TestContext::new().await;
+    let alice = ctx.individual("alice").await?;
+    let bob = ctx.individual("bob").await?;
+    let carol = ctx.individual("carol").await?;
+    let g1 = ctx.group(&alice, "g1").await?;
+
+    alice.add_member(bob.id(), g1, Admin).await?;
+    alice.add_member(carol.id(), g1, Read).await?;
+    ctx.sync_all_unsent().await?;
+    bob.add_member(carol.id(), g1, Read).await?;
+    ctx.sync_all_unsent().await?;
+
+    let cut = alice.revoke_member(carol.id(), false, g1).await?;
+    let revocations: BTreeSet<Digest<RevocationId>> = cut
+        .revocations()
+        .iter()
+        .map(|revocation| revocation.digest().coerce())
+        .collect();
+    assert_eq!(revocations.len(), 2, "an Admin names both delegations");
+
+    let regrant = alice.add_member(carol.id(), g1, Read).await?;
+    assert_eq!(
+        regrant.delegations.len(),
+        2,
+        "one delegation per revocation"
+    );
+    assert_eq!(
+        cited(&regrant),
+        revocations.iter().copied().map(Some).collect(),
+        "each revocation is cited once"
+    );
+    assert_eq!(
+        members(&alice, g1).await?.get(&carol.id().into()),
+        Some(&Read)
+    );
+
+    // Cut again: every delegation to carol, the two just issued included, is revoked, and the
+    // next re-grant answers what no delegation cites yet.
+    alice.revoke_member(carol.id(), false, g1).await?;
+    alice.add_member(carol.id(), g1, Read).await?;
+    let (revocations, citations) = revocations_and_citations(&alice, g1, carol.id()).await?;
+    assert!(
+        revocations.is_subset(&citations),
+        "every revocation reaching carol is cited"
+    );
+    assert_eq!(
+        members(&alice, g1).await?.get(&carol.id().into()),
+        Some(&Read)
+    );
+    Ok(())
+}
+
+/// A grant that no revocation reaches stays one uncited delegation, and so does a repeated
+/// grant to a member nothing cut.
+#[tokio::test]
+async fn a_grant_no_revocation_reaches_is_one_uncited_delegation() -> Result<()> {
+    let mut ctx = TestContext::new().await;
+    let alice = ctx.individual("alice").await?;
+    let carol = ctx.individual("carol").await?;
+    let dan = ctx.individual("dan").await?;
+    let g1 = ctx.group(&alice, "g1").await?;
+
+    alice.add_member(carol.id(), g1, Read).await?;
+    alice.revoke_member(carol.id(), false, g1).await?;
+    let to_dan = alice.add_member(dan.id(), g1, Read).await?;
+    assert_eq!(
+        cited(&to_dan),
+        BTreeSet::from([None]),
+        "a revocation of carol's access does not reach dan"
     );
     Ok(())
 }
