@@ -66,7 +66,7 @@ use core::fmt;
 use keyhive_crypto::{digest::Digest, identifier::Identifier, verified::Verified};
 use keyline::{
     certificate::{Certificate, CertificateId, VerifiedCertificate},
-    contract::{set_digest, CertificateSet, Version},
+    contract::{set_digest, CertificateSet, Standing, Version},
     delegation::Delegation,
     power::Power,
     revocation::{Revocation, RevocationId},
@@ -303,6 +303,43 @@ impl<W> State<W> {
     #[instrument(level = "trace", skip(self), fields(%subject))]
     pub fn closure(&self, subject: Identifier) -> Vec<Certificate<W>> {
         let evaluation = self.evaluation();
+        let mut ids = Vec::new();
+        self.closure_ids(&evaluation, subject, &mut ids);
+        self.in_order(ids)
+    }
+
+    /// The union of the closures of `subjects`, in [`CertificateId`] order.
+    pub fn closures(&self, subjects: &BTreeSet<Identifier>) -> Vec<Certificate<W>> {
+        let evaluation = self.evaluation();
+        let mut ids = Vec::new();
+        for subject in subjects {
+            self.closure_ids(&evaluation, *subject, &mut ids);
+        }
+        self.in_order(ids)
+    }
+
+    /// Where `audience` stands over every subject of the set.
+    pub fn standing_over(&self, audience: Identifier) -> Standing {
+        let mut standing = Standing::default();
+        for subject in self.subjects() {
+            if subject == audience {
+                standing.live.insert(subject, Power::Admin);
+            } else if let Some(power) = self.effective_power(subject, audience) {
+                standing.live.insert(subject, power);
+            } else if self.positive_power(subject, audience).is_some() {
+                standing.cut.insert(subject);
+            }
+        }
+        standing
+    }
+
+    /// Push the identities of `subject`'s closure onto `ids`.
+    fn closure_ids(
+        &self,
+        evaluation: &Evaluation,
+        subject: Identifier,
+        ids: &mut Vec<CertificateId>,
+    ) {
         let nodes = evaluation
             .reaches
             .get(&subject)
@@ -313,18 +350,15 @@ impl<W> State<W> {
             .filter_map(|n| self.edges.get(n))
             .flat_map(Map::values)
             .flatten();
-        let ids: Vec<CertificateId> = delegations
-            .flat_map(|v| {
-                core::iter::once(CertificateId::from(v.digest())).chain(
-                    self.revocations_of
-                        .get(&v.digest())
-                        .into_iter()
-                        .flatten()
-                        .map(|r| CertificateId::Revocation(r.digest().coerce())),
-                )
-            })
-            .collect();
-        self.in_order(ids)
+        ids.extend(delegations.flat_map(|v| {
+            core::iter::once(CertificateId::from(v.digest())).chain(
+                self.revocations_of
+                    .get(&v.digest())
+                    .into_iter()
+                    .flatten()
+                    .map(|r| CertificateId::Revocation(r.digest().coerce())),
+            )
+        }));
     }
 
     /// A digest of the whole set.

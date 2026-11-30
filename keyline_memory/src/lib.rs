@@ -46,7 +46,7 @@ use keyhive_codec::traits::{Decode, Encode};
 use keyhive_crypto::{digest::Digest, identifier::Identifier};
 use keyline::{
     certificate::{Certificate, CertificateId, VerifiedCertificate},
-    contract::{CertificateSet, Keyline, Query, Version, Versioned},
+    contract::{CertificateSet, Keyline, Query, Standing, Version, Versioned},
     delegation::Delegation,
     power::Power,
     revocation::RevocationId,
@@ -194,6 +194,17 @@ impl<F: FutureForm, W: Encode + Decode> Keyline<F> for MemoryKeyline<W> {
 
     fn closure(&self, subject: Identifier) -> Query<'_, F, Vec<Certificate<W>>, Infallible> {
         F::from_future(self.read(move |s| s.closure(subject)))
+    }
+
+    fn standing_over(&self, audience: Identifier) -> Query<'_, F, Standing, Infallible> {
+        F::from_future(self.read(move |s| s.standing_over(audience)))
+    }
+
+    fn closures(
+        &self,
+        subjects: BTreeSet<Identifier>,
+    ) -> Query<'_, F, Vec<Certificate<W>>, Infallible> {
+        F::from_future(self.read(move |s| s.closures(&subjects)))
     }
 
     fn digest(&self) -> Query<'_, F, Digest<CertificateSet>, Infallible> {

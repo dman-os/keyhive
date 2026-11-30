@@ -36,7 +36,7 @@ pub mod scenarios;
 
 use crate::{
     certificate::{Certificate, CertificateId, VerifiedCertificate},
-    contract::{CertificateSet, Keyline, Query, Version},
+    contract::{CertificateSet, Keyline, Query, Standing, Version},
     delegation::Delegation,
     power::Power,
     revocation::{Revocation, RevocationId},
@@ -270,6 +270,14 @@ impl<C: Backend> Harness<C> {
         self.answer(self.store.closure(subject))
     }
 
+    pub fn standing_over(&self, audience: Identifier) -> Standing {
+        self.answer(self.store.standing_over(audience))
+    }
+
+    pub fn closures(&self, subjects: BTreeSet<Identifier>) -> Vec<Certificate<C::Watermark>> {
+        self.answer(self.store.closures(subjects))
+    }
+
     pub fn digest(&self) -> Digest<CertificateSet> {
         self.answer(self.store.digest())
     }
@@ -378,6 +386,7 @@ macro_rules! __keyline_conformance_laws {
             closure_is_sufficient,
             members_for_subset_answers_as_the_subset,
             batches_equal_singles,
+            batched_reads_equal_single_reads,
             interleaving_is_invisible,
         );
     };
