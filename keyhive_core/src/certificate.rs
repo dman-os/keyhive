@@ -348,7 +348,7 @@ mod tests {
     use keyhive_crypto::digest::Digest;
     use keyline::{
         certificate::{CertificateId, VerifiedCertificate},
-        contract::{CertificateSet, Query, Version},
+        contract::{CertificateSet, Query, Standing, Version},
         revocation::RevocationId,
     };
     use keyline_memory::MemoryKeyline;
@@ -678,6 +678,20 @@ mod tests {
         fn closure(
             &self,
             _subject: Identifier,
+        ) -> Query<'_, Sendable, Vec<Certificate<u64>>, Self::Error> {
+            Keyline::<Sendable>::certificates(&self.0)
+        }
+
+        fn standing_over(
+            &self,
+            audience: Identifier,
+        ) -> Query<'_, Sendable, Standing, Self::Error> {
+            Keyline::<Sendable>::standing_over(&self.0, audience)
+        }
+
+        fn closures(
+            &self,
+            _subjects: BTreeSet<Identifier>,
         ) -> Query<'_, Sendable, Vec<Certificate<u64>>, Self::Error> {
             Keyline::<Sendable>::certificates(&self.0)
         }

@@ -105,6 +105,21 @@ impl<F: FutureForm, T: ContentRef> KeyhiveStore<F, T> for MemoryKeyhiveStore<T> 
         F::ready(Ok(ops))
     }
 
+    fn load_prekey_ops_of<'a>(
+        &'a self,
+        who: &'a [IndividualId],
+    ) -> F::Future<'a, Result<BTreeMap<IndividualId, Vec<Arc<KeyOp>>>, Self::Error>> {
+        let inner = self.lock();
+        let ops = who
+            .iter()
+            .filter_map(|id| {
+                let held: Vec<Arc<KeyOp>> = inner.prekey_ops.get(id)?.values().cloned().collect();
+                (!held.is_empty()).then_some((*id, held))
+            })
+            .collect();
+        F::ready(Ok(ops))
+    }
+
     fn append_prekey_ops<'a>(
         &'a self,
         who: IndividualId,
@@ -168,6 +183,21 @@ impl<F: FutureForm, T: ContentRef> KeyhiveStore<F, T> for MemoryKeyhiveStore<T> 
             .get(&doc)
             .map(|ops| ops.values().cloned().collect())
             .unwrap_or_default();
+        F::ready(Ok(ops))
+    }
+
+    fn load_cgka_ops_of<'a>(
+        &'a self,
+        docs: &'a [DocumentId],
+    ) -> F::Future<'a, Result<Vec<Arc<Verified<CgkaOperation>>>, Self::Error>> {
+        let mut inner = self.lock();
+        let mut ops = Vec::new();
+        for doc in docs {
+            inner.cgka_reads.push(*doc);
+            if let Some(held) = inner.cgka_ops.get(doc) {
+                ops.extend(held.values().cloned());
+            }
+        }
         F::ready(Ok(ops))
     }
 
