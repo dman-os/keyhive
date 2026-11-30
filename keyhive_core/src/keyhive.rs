@@ -4655,20 +4655,26 @@ where
         events: Vec<StaticEvent<T>>,
     ) -> Vec<Arc<StaticEvent<T>>> {
         tracing::debug!("Keyhive::ingest_unsorted_static_events()");
-        use std::collections::{HashMap, HashSet};
-        let mut unique_events: HashMap<Digest<StaticEvent<T>>, Arc<VerifiedEvent<T>>> = self
+        use std::collections::HashSet;
+        // The events are received in the order they are listed here: the waiting ones first, then
+        // the handed-in ones in the order they were handed in. A map's `into_values` would receive
+        // them in the process's random hash order, and the order events apply in is the order they
+        // are announced in, which a caller that numbers or persists them sees; so the digests are
+        // only a membership set and the events a list.
+        let mut unique_events: Vec<Arc<VerifiedEvent<T>>> = self
             .pending_events
             .lock()
             .await
             .iter()
-            .map(|event| (event.digest(), event.dupe()))
+            .map(|event| event.dupe())
             .collect();
         let replayed_pending: HashSet<Digest<StaticEvent<T>>> =
-            unique_events.keys().copied().collect();
+            unique_events.iter().map(|event| event.digest()).collect();
+        let mut listed = replayed_pending.clone();
 
         for event in events {
             let digest = event.digest();
-            if unique_events.contains_key(&digest) {
+            if listed.contains(&digest) {
                 continue;
             }
             if let StaticEvent::CgkaOperation(op) = &event {
@@ -4678,12 +4684,13 @@ where
             }
             match event.verify() {
                 Ok(event) => {
-                    unique_events.insert(digest, Arc::new(event));
+                    listed.insert(digest);
+                    unique_events.push(Arc::new(event));
                 }
                 Err(e) => tracing::warn!(error = %e, "dropping an event that does not verify"),
             }
         }
-        let mut epoch: Vec<Arc<VerifiedEvent<T>>> = unique_events.into_values().collect();
+        let mut epoch = unique_events;
 
         loop {
             let mut next_epoch = vec![];
