@@ -2929,7 +2929,9 @@ where
         &self,
         who: impl Into<Identifier>,
     ) -> Result<HashMap<Digest<Event<T>>, Event<T>>, HydrateError> {
+        let instr_start = std::time::Instant::now(); // INSTR
         let (certs, cgka_ops, prekeys) = self.ops_for_agent(who.into()).await?;
+        let instr_ops = instr_start.elapsed(); // INSTR
         let mut ops = HashMap::new();
 
         for key_op in prekeys.values().flatten() {
@@ -2947,6 +2949,7 @@ where
             ops.insert(op.digest(), op);
         }
 
+        tracing::info!(events = ops.len(), ?instr_ops, total = ?instr_start.elapsed(), "INSTR keyhive events_for_agent timing"); // INSTR
         Ok(ops)
     }
 
@@ -2964,11 +2967,15 @@ where
         ),
         HydrateError,
     > {
+        let instr_start = std::time::Instant::now(); // INSTR
         let certs = self.certificates_for_agent(who).await?;
+        let instr_certs = instr_start.elapsed(); // INSTR
         let cgka_ops = self.cgka_ops_reachable_by_agent(who).await?;
+        let instr_cgka = instr_start.elapsed(); // INSTR
         let prekeys = self
             .prekey_ops_referenced_by(who, &certs, &cgka_ops)
             .await?;
+        tracing::info!(certs = certs.len(), cgka = cgka_ops.len(), ?instr_certs, ?instr_cgka, total = ?instr_start.elapsed(), "INSTR keyhive ops_for_agent timing"); // INSTR
         Ok((certs, cgka_ops, prekeys))
     }
 
