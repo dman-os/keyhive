@@ -621,6 +621,63 @@ where
         });
 }
 
+/// The batched reads answer as the single reads they stand for: `standing_over` lists each
+/// subject by its `effective_power` (or `positive_power`, for a subject cut off), and `closures`
+/// is the union of the `closure`s of the subjects asked, in order and without repeats.
+pub fn batched_reads_equal_single_reads<C: Backend>()
+where
+    C::Watermark: TestWatermark,
+{
+    bolero::check!()
+        .with_arbitrary::<(CertSet<C::Watermark>, u8)>()
+        .for_each(|(set, pick)| {
+            let k: Harness<C> = build(set.certs.iter().cloned());
+            let subjects = k.subjects();
+            for audience in ids() {
+                let standing = k.standing_over(audience);
+                for subject in &subjects {
+                    let effective = if *subject == audience {
+                        Some(Power::Admin)
+                    } else {
+                        k.effective_power(*subject, audience)
+                    };
+                    assert_eq!(standing.live.get(subject).copied(), effective);
+                    assert_eq!(
+                        standing.cut.contains(subject),
+                        effective.is_none() && k.positive_power(*subject, audience).is_some(),
+                    );
+                }
+                assert!(standing
+                    .live
+                    .keys()
+                    .chain(&standing.cut)
+                    .all(|s| subjects.contains(s)));
+            }
+
+            // every subject, then every other one, then none, then one
+            let every = subjects.clone();
+            let alternate: BTreeSet<Identifier> = subjects
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(at, _)| (at + usize::from(*pick)) % 2 == 0)
+                .map(|(_, subject)| subject)
+                .collect();
+            let one: BTreeSet<Identifier> = subjects
+                .iter()
+                .copied()
+                .nth(usize::from(*pick) % subjects.len().max(1))
+                .into_iter()
+                .collect();
+            for asked in [every, alternate, BTreeSet::new(), one] {
+                let mut expected: Vec<_> = asked.iter().flat_map(|s| k.closure(*s)).collect();
+                expected.sort_by_key(|cert| cert.id());
+                expected.dedup_by_key(|cert| cert.id());
+                assert_eq!(k.closures(asked), expected);
+            }
+        });
+}
+
 /// Querying after every insert, then finishing, answers as building the whole
 /// set fresh. A backend that caches must drop what an insert invalidates.
 pub fn interleaving_is_invisible<C: Backend>()

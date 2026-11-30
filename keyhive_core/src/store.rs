@@ -101,6 +101,15 @@ pub trait KeyhiveStore<F: FutureForm, T: ContentRef> {
         who: IndividualId,
     ) -> F::Future<'_, Result<Vec<Arc<KeyOp>>, Self::Error>>;
 
+    /// The prekey operations of each of `who`, in one read: the same as
+    /// [`load_prekey_ops`](Self::load_prekey_ops) for each, with an individual
+    /// that holds none left out. A backend that is not in memory pays a round
+    /// trip per call, so a caller that needs many individuals asks this.
+    fn load_prekey_ops_of<'a>(
+        &'a self,
+        who: &'a [IndividualId],
+    ) -> F::Future<'a, Result<BTreeMap<IndividualId, Vec<Arc<KeyOp>>>, Self::Error>>;
+
     /// Keep prekey operations of `who`, which signed each of them.
     fn append_prekey_ops<'a>(
         &'a self,
@@ -142,6 +151,13 @@ pub trait KeyhiveStore<F: FutureForm, T: ContentRef> {
         &self,
         doc: DocumentId,
     ) -> F::Future<'_, Result<Vec<Arc<Verified<CgkaOperation>>>, Self::Error>>;
+
+    /// The CGKA operations of each of `docs`, concatenated, in one read: the
+    /// same as [`load_cgka_ops`](Self::load_cgka_ops) for each.
+    fn load_cgka_ops_of<'a>(
+        &'a self,
+        docs: &'a [DocumentId],
+    ) -> F::Future<'a, Result<Vec<Arc<Verified<CgkaOperation>>>, Self::Error>>;
 
     /// The CGKA operations of `doc` with these digests, for a caller serving
     /// a peer the ones it may see. A backend indexes them by `(doc, digest)`.

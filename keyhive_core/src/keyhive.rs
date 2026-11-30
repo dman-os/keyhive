@@ -75,7 +75,7 @@ use keyhive_crypto::{
 };
 use keyline::{
     certificate::{Certificate, CertificateId, VerifiedCertificate},
-    contract::{Keyline, Version},
+    contract::{Keyline, Standing, Version},
     delegation::Delegation,
     power::Power,
     revocation::Revocation,
@@ -2812,27 +2812,9 @@ where
         &self,
         who: Identifier,
     ) -> Result<BTreeMap<Identifier, Power>, KeylineStorageError<K::Error>> {
-        let audience = who;
-        let subjects = self
-            .keyline()
-            .subjects()
-            .await
-            .map_err(KeylineStorageError::new)?
-            .value;
-        let mut standing = BTreeMap::new();
-        for subject in subjects.into_iter().filter(|s| *s != audience) {
-            let Some(can) = self
-                .keyline()
-                .effective_power(subject, audience)
-                .await
-                .map_err(KeylineStorageError::new)?
-                .value
-            else {
-                continue;
-            };
-            standing.insert(subject, can);
-        }
-        Ok(standing)
+        let mut live = self.standing(who).await?.live;
+        live.remove(&who);
+        Ok(live)
     }
 
     #[instrument(skip_all)]
@@ -2953,38 +2935,20 @@ where
             referenced.extend(referenced_by_cgka_op(op));
         }
 
-        let mut map: HashMap<Identifier, CaMap<KeyOp>> = HashMap::new();
-        for id in referenced {
-            if let Some(ops) = self.held_prekey_ops(id).await? {
-                map.insert(id, ops);
-            }
-        }
-        Ok(map.into())
+        Ok(self.held_prekey_ops_of(referenced).await?.into())
     }
 
-    /// The subjects in Keyline `who` stands over, split by whether it still
-    /// does: those it has effective standing over (itself included), and
-    /// those it has only positive standing over, having been cut off.
-    async fn standing_over(
-        &self,
-        who: Identifier,
-    ) -> Result<(Vec<Identifier>, Vec<Identifier>), KeylineStorageError<K::Error>> {
-        let audience = who;
-        let (mut live, mut cut) = (Vec::new(), Vec::new());
-        for subject in self.subjects().await? {
-            let effective = self
-                .keyline()
-                .effective_power(subject, audience)
-                .await
-                .map_err(KeylineStorageError::new)?
-                .value;
-            if subject == audience || effective.is_some() {
-                live.push(subject);
-            } else if self.positive_power(subject, audience).await?.is_some() {
-                cut.push(subject);
-            }
-        }
-        Ok((live, cut))
+    /// Where `who` stands over every subject in Keyline: those it has
+    /// effective standing over (itself included), and those it has only
+    /// positive standing over, having been cut off. One read of Keyline,
+    /// however many subjects there are.
+    async fn standing(&self, who: Identifier) -> Result<Standing, KeylineStorageError<K::Error>> {
+        Ok(self
+            .keyline()
+            .standing_over(who)
+            .await
+            .map_err(KeylineStorageError::new)?
+            .value)
     }
 
     /// Every subject in Keyline.
@@ -3053,13 +3017,16 @@ where
         &self,
         who: Identifier,
     ) -> Result<Vec<Certificate<ContentHeads<T>>>, KeylineStorageError<K::Error>> {
-        let mut certs = BTreeMap::new();
-        let (live, cut) = self.standing_over(who).await?;
-        for subject in live {
-            for cert in self.closure(subject).await? {
-                certs.insert(cert.id(), cert);
-            }
-        }
+        let Standing { live, cut } = self.standing(who).await?;
+        let mut certs: BTreeMap<_, _> = self
+            .keyline()
+            .closures(live.into_keys().collect())
+            .await
+            .map_err(KeylineStorageError::new)?
+            .value
+            .into_iter()
+            .map(|cert| (cert.id(), cert))
+            .collect();
         let audience = who;
         for subject in cut {
             for cert in explanation(self.keyline(), subject, audience).await? {
@@ -3095,12 +3062,23 @@ where
         let standing = self.standing_over_subjects(who.into()).await?;
         let held = self.held_documents().await?;
         let mut ops = Vec::new();
+        let mut unloaded = Vec::new();
         for subject in standing.into_keys() {
             let doc_id = DocumentId(subject);
-            if held.contains(&doc_id) {
-                ops.extend(self.held_cgka_ops(doc_id).await?);
+            if !held.contains(&doc_id) {
+                continue;
+            }
+            match self.cgka_ops_for_doc(&doc_id).await {
+                Some(loaded) => ops.extend(loaded),
+                None => unloaded.push(doc_id),
             }
         }
+        ops.extend(
+            self.store
+                .load_cgka_ops_of(&unloaded)
+                .await
+                .map_err(|e| HydrateError::Store(Box::new(e)))?,
+        );
         Ok(ops)
     }
 
@@ -3136,22 +3114,33 @@ where
             .map_err(|e| HydrateError::Store(Box::new(e)))
     }
 
-    /// The prekey operations of `id` this replica knows: the ones loaded and
-    /// the ones its store holds, or `None` if it knows none.
-    async fn held_prekey_ops(&self, id: Identifier) -> Result<Option<CaMap<KeyOp>>, HydrateError> {
-        let mut ops = match self.individual_state(IndividualId(id)).await {
-            Some(state) => state.lock().await.prekey_ops().clone(),
-            None => CaMap::new(),
-        };
-        for op in self
+    /// The prekey operations of each of `ids` this replica knows, the ones
+    /// loaded and the ones its store holds, in one read of the store. An id it
+    /// knows none of is left out.
+    async fn held_prekey_ops_of(
+        &self,
+        ids: impl IntoIterator<Item = Identifier>,
+    ) -> Result<HashMap<Identifier, CaMap<KeyOp>>, HydrateError> {
+        let ids: Vec<IndividualId> = ids.into_iter().map(IndividualId).collect();
+        let mut stored = self
             .store
-            .load_prekey_ops(IndividualId(id))
+            .load_prekey_ops_of(&ids)
             .await
-            .map_err(|e| HydrateError::Store(Box::new(e)))?
-        {
-            ops.insert(op);
+            .map_err(|e| HydrateError::Store(Box::new(e)))?;
+        let mut held = HashMap::new();
+        for id in ids {
+            let mut ops = match self.individual_state(id).await {
+                Some(state) => state.lock().await.prekey_ops().clone(),
+                None => CaMap::new(),
+            };
+            for op in stored.remove(&id).unwrap_or_default() {
+                ops.insert(op);
+            }
+            if !ops.is_empty() {
+                held.insert(id.0, ops);
+            }
         }
-        Ok((!ops.is_empty()).then_some(ops))
+        Ok(held)
     }
 
     /// Every CGKA operation in this replica's CGKA graph for `doc`, joined or
@@ -3272,13 +3261,8 @@ where
             }
         }
 
-        let mut key_ops_cache: HashMap<Identifier, CaMap<KeyOp>> = HashMap::new();
         let candidates: BTreeSet<Identifier> = index.values().flatten().copied().collect();
-        for id in candidates {
-            if let Some(ops) = self.held_prekey_ops(id).await? {
-                key_ops_cache.insert(id, ops);
-            }
-        }
+        let key_ops_cache = self.held_prekey_ops_of(candidates).await?;
         for needs in index.values_mut() {
             needs.retain(|id| key_ops_cache.contains_key(id));
         }

@@ -200,10 +200,38 @@ pub trait Keyline<F: FutureForm> {
         subject: Identifier,
     ) -> Query<'_, F, Vec<Certificate<Self::RetentionWatermark>>, Self::Error>;
 
+    /// Every subject of the set (see [`Keyline::subjects`]) `audience` stands over, in one read:
+    /// each answer is of the one version returned.
+    ///
+    /// A caller that asks [`Keyline::effective_power`] of every subject pays a read per subject;
+    /// a backend that is not in memory pays a round trip for each, so this is the question a
+    /// caller that needs the whole picture asks.
+    fn standing_over(&self, audience: Identifier) -> Query<'_, F, Standing, Self::Error>;
+
+    /// The union of the [`Keyline::closure`] of each of `subjects`, in [`CertificateId`] order and
+    /// without repeats, in one read. A certificate in several closures (a group's delegations
+    /// under every document that names the group) is returned once.
+    fn closures(
+        &self,
+        subjects: BTreeSet<Identifier>,
+    ) -> Query<'_, F, Vec<Certificate<Self::RetentionWatermark>>, Self::Error>;
+
     /// A digest of the whole set. Same set (in any order), same digest.
     /// Backends compute it with [`set_digest`]. It identifies the set across
     /// replicas; a [`Version`] identifies it only within one store.
     fn digest(&self) -> Query<'_, F, Digest<CertificateSet>, Self::Error>;
+}
+
+/// What [`Keyline::standing_over`] answers: where one audience stands over every subject of the
+/// set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// The subjects the audience has effective power over, with that power. The audience itself
+    /// is here when it is a subject: every node is `Admin` over itself by axiom.
+    pub live: BTreeMap<Identifier, Power>,
+    /// The subjects the audience has positive power over and no effective power: it was cut off
+    /// by a revocation.
+    pub cut: BTreeSet<Identifier>,
 }
 
 /// What every [`Keyline`] query returns: a future of the answer and the
