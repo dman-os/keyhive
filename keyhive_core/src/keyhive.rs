@@ -1521,17 +1521,32 @@ where
     }
 
     /// `d` as `issuer` would sign it, or a re-issue of it that no revocation
-    /// names. A delegation
-    /// byte-identical to a revoked one would be that same, dead, certificate,
-    /// so it is re-issued citing the revocation; if that re-issue was revoked
-    /// in turn, it cites that revocation instead, and so on. Each revocation
-    /// names one digest, so no two candidates share a first revocation, and
-    /// the walk ends.
+    /// names. A delegation byte-identical to a revoked one would be that same,
+    /// dead, certificate, so it is re-issued citing a revocation of it; if
+    /// that re-issue was revoked in turn, it cites a revocation of that
+    /// instead, and so on.
+    ///
+    /// A delegation may have several revocations (an Admin's `revoke_member`
+    /// revokes every delegation to the member each time, the earlier heals
+    /// included). Which one a re-issue cites is the issuer's to choose
+    /// (Keyline: "any of them serves"), but it must not be a coin toss: citing
+    /// a revocation whose re-issue is already held forks the lineage, leaves
+    /// the newest delegation revoked and healed by nobody, and the answer then
+    /// depends on digest order. So the walk follows a revocation whose
+    /// re-issue this replica already holds, which is the chain of heals so
+    /// far, and only past the end of it signs a new one. Where concurrent
+    /// heals made several such branches, the smallest digest is followed.
     async fn unrevoked(
         &self,
         issuer: Identifier,
         mut d: Delegation,
     ) -> Result<Delegation, KeylineStorageError<K::Error>> {
+        let held = self
+            .keyline()
+            .delegations_to(d.subject, d.audience)
+            .await
+            .map_err(KeylineStorageError::new)?
+            .value;
         loop {
             let revocations = self
                 .keyline()
@@ -1539,10 +1554,14 @@ where
                 .await
                 .map_err(KeylineStorageError::new)?
                 .value;
-            match revocations.first() {
-                Some(revocation) => d = d.reissue(*revocation),
-                None => return Ok(d),
-            }
+            let Some(first) = revocations.first() else {
+                return Ok(d);
+            };
+            let next = revocations
+                .iter()
+                .map(|revocation| d.reissue(*revocation))
+                .find(|reissue| held.contains_key(&Digest::of(&issuer, &reissue.encode())));
+            d = next.unwrap_or_else(|| d.reissue(*first));
         }
     }
 

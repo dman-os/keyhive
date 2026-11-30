@@ -1,6 +1,7 @@
 //! Membership through groups: routes, attenuation along a chain, and who may
 //! extend or cut one, asked of Keyline through `Keyhive`.
 
+use future_form::Sendable;
 use keyhive_core::{
     content::heads::ContentHeads,
     principal::group::{id::GroupId, RevokeMemberError},
@@ -9,6 +10,7 @@ use keyhive_core::{
 use keyhive_crypto::identifier::Identifier;
 use keyline::{
     certificate::Certificate,
+    contract::Keyline,
     delegation::Delegation,
     power::Power::{self, Admin, Edit, Read},
     revocation::Revocation,
@@ -630,5 +632,65 @@ async fn adoption_reissues_a_clamped_delegation_at_its_clamped_level() -> Result
         alice.access_for_doc(frank.id(), design_doc).await?,
         Some(Read)
     );
+    Ok(())
+}
+
+/// Grant, revoke, grant (a heal), revoke again (`revoke_member` names every
+/// delegation to the member, live or not, so it revokes the first delegation a
+/// second time as well as the heal), grant. The last grant cites a revocation of
+/// the newest delegation, the heal, whichever revocation of the first delegation
+/// has the smallest digest: `revocations_of` is ordered by digest, which is
+/// different on every run because the keys are.
+#[tokio::test]
+async fn a_second_heal_cites_a_revocation_of_the_newest_delegation() -> Result<()> {
+    for _ in 0..16 {
+        let mut ctx = TestContext::new().await;
+        let alice = ctx.individual("alice").await?;
+        let bob = ctx.individual("bob").await?;
+        let g1 = alice
+            .generate_doc(vec![], nonempty::nonempty![[0u8; 32]])
+            .await?;
+
+        for round in 0u8..3 {
+            alice.add_member(bob.id(), g1, Edit).await?;
+            // revocations that differ only by watermark are distinct certificates
+            alice.set_content_heads(g1, [[round + 1; 32]]).await?;
+            if let Err(error) = alice.revoke_member(bob.id(), false, g1).await {
+                panic!("alice revokes bob: {error:?}");
+            }
+        }
+        // the third revocation is only there to keep every delegation dead
+        let delegations = Keyline::<Sendable>::delegations_to(
+            alice.keyline(),
+            Identifier::from(g1),
+            Identifier::from(bob.id()),
+        )
+        .await?
+        .value;
+        let mut depth = BTreeMap::new();
+        for (digest, (_, delegation)) in &delegations {
+            let mut chain = 0;
+            let mut cited = delegation.citation;
+            while let Some(revocation) = cited {
+                chain += 1;
+                let mut named = None;
+                for target in delegations.keys() {
+                    let held = Keyline::<Sendable>::revocations_of(alice.keyline(), *target)
+                        .await?
+                        .value;
+                    if held.contains(&revocation) {
+                        named = Some(*target);
+                    }
+                }
+                cited = delegations[&named.expect("a held revocation")].1.citation;
+            }
+            depth.insert(*digest, chain);
+        }
+        // one chain: each grant cites a revocation of the one before it, so the
+        // depths are 0, 1, 2 and never two delegations at one depth
+        let mut depths: Vec<_> = depth.values().copied().collect();
+        depths.sort();
+        assert_eq!(depths, [0, 1, 2], "a single lineage, not a fork of heals");
+    }
     Ok(())
 }
