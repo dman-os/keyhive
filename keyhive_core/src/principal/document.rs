@@ -680,8 +680,15 @@ pub enum GenerateDocError<E: core::error::Error + 'static> {
     #[error(transparent)]
     KeylineStorage(#[from] KeylineStorageError<E>),
 
+    /// The founder reaches no read power over the document: it is neither a
+    /// root audience nor reached through the certificates already stored.
     #[error("the document's owner is not one of its readers")]
     OwnerCannotRead,
+
+    /// The founder reads the document but is neither a root audience nor an
+    /// `Admin` of one, so peers would deny its first CGKA operation.
+    #[error("the document's owner can neither be a root audience nor administer one")]
+    OwnerCannotStartHistory,
 
     #[error("no secret key for the prekey the document's owner is added with")]
     OwnerHoldsNoPrekeySecret,

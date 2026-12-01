@@ -19,22 +19,24 @@ use thiserror::Error;
 
 use core::marker::PhantomData;
 
-/// Signs the root edges of a freshly created subject: an `Admin` delegation
-/// from the subject's own key to each creator.
+/// Signs the root edges of a freshly created subject: one delegation from the
+/// subject's own key to each `(audience, power)` in `roots`, at exactly that
+/// power. Nothing is added: a subject founded at `Edit` has no `Admin`
+/// anywhere unless a root names one.
 ///
 /// `signer` is the subject's ephemeral key, which is discarded once the
 /// subject exists, so these are the only certificates it ever signs. They
 /// never die by cascade: nothing above the subject can lose standing.
-pub(crate) fn root_edges<I: IntoIterator<Item = Identifier>>(
+pub(crate) fn root_edges<I: IntoIterator<Item = (Identifier, Power)>>(
     signer: &dyn SyncSignerBasic,
     subject: Identifier,
-    creators: I,
+    roots: I,
 ) -> Result<Vec<Verified<Delegation>>, CertificateError> {
     let signer = Ephemeral { signer, subject };
-    creators
+    roots
         .into_iter()
-        .map(|creator| {
-            let edge = Delegation::new(creator, subject, Power::Admin);
+        .map(|(audience, power)| {
+            let edge = Delegation::new(audience, subject, power);
             Ok(Verified::sign_sync(&edge, &signer)?)
         })
         .collect()
@@ -354,26 +356,26 @@ mod tests {
     use keyline_memory::MemoryKeyline;
     use tokio::runtime::Builder;
 
-    /// Root edges are signed by the subject, name each creator as an `Admin`
-    /// audience, and verify.
+    /// Root edges are signed by the subject, name each root as an audience at
+    /// its own power, and verify.
     #[test]
-    fn root_edges_are_admin_from_the_subject() {
+    fn root_edges_carry_their_own_power_from_the_subject() {
         let subject = SigningKey::from_bytes(&[1; 32]);
-        let creators: Vec<Identifier> = [[2; 32], [3; 32]]
-            .map(|seed| Identifier::from(&SigningKey::from_bytes(&seed)))
+        let roots: Vec<(Identifier, Power)> = [([2; 32], Power::Admin), ([3; 32], Power::Edit)]
+            .map(|(seed, power)| (Identifier::from(&SigningKey::from_bytes(&seed)), power))
             .into();
-        let edges = root_edges(&subject, Identifier::from(&subject), creators.clone())
+        let edges = root_edges(&subject, Identifier::from(&subject), roots.clone())
             .expect("valid keys sign");
 
         let subject_id = Identifier::from(&subject);
         assert_eq!(edges.len(), 2);
-        for (edge, creator) in edges.iter().zip(&creators) {
+        for (edge, (audience, power)) in edges.iter().zip(&roots) {
             let d = edge.payload();
             assert_eq!(
                 (edge.issuer(), d.subject, d.power),
-                (subject_id, subject_id, Power::Admin)
+                (subject_id, subject_id, *power)
             );
-            assert_eq!(d.audience, *creator);
+            assert_eq!(d.audience, *audience);
             let reverified = (**edge.signed()).clone().verify().expect("verifies");
             assert_eq!(reverified.digest(), edge.digest());
         }
