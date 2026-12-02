@@ -44,7 +44,10 @@ async fn role_with_member(power: keyline::power::Power) -> TestResult<(Hive, Hiv
 }
 
 async fn history_of(observer: &Hive, doc: DocumentId) -> usize {
-    observer.cgka_ops_for_doc(&doc).await.map_or(0, |ops| ops.len())
+    observer
+        .cgka_ops_for_doc(&doc)
+        .await
+        .map_or(0, |ops| ops.len())
 }
 
 /// An `Edit` member of the role founds a document rooted only in the role, starts its
@@ -79,7 +82,9 @@ async fn the_founder_claim_grants_the_founder_nothing() -> TestResult<()> {
     let members = bob.reachable_members(doc).await?;
     assert_eq!(members.get(&role), Some(&Edit));
     assert!(
-        members.values().all(|power| *power < keyline::power::Power::Admin),
+        members
+            .values()
+            .all(|power| *power < keyline::power::Power::Admin),
         "nobody holds Admin: {members:?}"
     );
     Ok(())
@@ -102,14 +107,19 @@ async fn a_founder_below_edit_is_refused_at_founding() -> TestResult<()> {
 /// Revoking the founder after the genesis does not invalidate it: the first operation is judged
 /// over the certificates it cites, which predate the revocation.
 #[tokio::test]
-async fn a_later_revocation_of_the_founder_keeps_the_genesis_it_was_entitled_to() -> TestResult<()> {
+async fn a_later_revocation_of_the_founder_keeps_the_genesis_it_was_entitled_to() -> TestResult<()>
+{
     let (alice, bob, role) = role_with_member(Edit).await?;
     let doc = bob
         .generate_doc_with_roots(vec![(role, Edit)], nonempty![[0u8; 32]])
         .await?;
 
     alice
-        .revoke_member(bob.id(), true, keyhive_core::principal::group::id::GroupId::from(role))
+        .revoke_member(
+            bob.id(),
+            true,
+            keyhive_core::principal::group::id::GroupId::from(role),
+        )
         .await?;
     deliver(&bob, &alice).await?;
     assert!(

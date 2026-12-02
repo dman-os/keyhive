@@ -1790,7 +1790,11 @@ where
             return Err(GenerateDocError::AlreadyExists(doc_id));
         }
         let (doc_id, edges) = self
-            .found::<GenerateDocError<K::Error>>(&roots, Some(reserved_signer), Some(self.active.id().into()))
+            .found::<GenerateDocError<K::Error>>(
+                &roots,
+                Some(reserved_signer),
+                Some(self.active.id().into()),
+            )
             .await?;
         self.generate_doc_from_roots(DocumentId(doc_id), edges, initial_content_heads)
             .await
