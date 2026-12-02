@@ -502,7 +502,10 @@ mod tests {
         .await
         .unwrap();
         recorder.0.lock().unwrap().clear();
-        #[allow(clippy::arc_with_non_send_sync, reason = "the csprng API takes an Arc<Mutex<_>>; the test never crosses threads")]
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "the csprng API takes an Arc<Mutex<_>>; the test never crosses threads"
+        )]
         let csprng = Arc::new(Mutex::new(rand::thread_rng()));
 
         let expanded = active.expand_prekeys(csprng.dupe()).await.unwrap();
