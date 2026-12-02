@@ -702,3 +702,148 @@ async fn test_group_member_is_known_before_its_defining_delegation() -> TestResu
 fn issued_by(signed: &Signed<Delegation>, issuer: Identifier) -> bool {
     signed.issuer() == issuer
 }
+
+/// The only way to get concurrent roots under the named-founder rule: the founder itself signs
+/// two divergent first CGKA operations (here, its self-add under two different prekeys). Two
+/// replicas that receive them in opposite orders converge through the first-op tiebreak.
+#[tokio::test]
+async fn a_founder_who_equivocates_converges_whichever_root_arrives_first() -> TestResult {
+    test_utils::init_logging();
+    // The tiebreak sorts concurrent roots by id, and the id of an op depends on its signer
+    // and payload, so both sort orders of the two roots are exercised by retrying with fresh keys.
+    let mut orders = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        let alice_roots_first = founder_equivocation_converges()
+            .await
+            .map_err(|e| format!("founder equivocation: {e:?}"))?;
+        orders.insert(alice_roots_first);
+    }
+    assert_eq!(orders.len(), 2, "both id orders of the two roots were exercised");
+    Ok(())
+}
+
+/// Alice founds a document and signs a second, divergent first operation. Bob receives the
+/// divergent one before Alice's own history; Alice receives it after hers. Both must end with
+/// the same CGKA group and graph. Answers whether Alice's own root sorted before the divergent one.
+async fn founder_equivocation_converges() -> Result<bool, Box<dyn std::error::Error>> {
+    let alice_signer = MemorySigner::generate(&mut OsRng);
+    let bob_signer = MemorySigner::generate(&mut OsRng);
+    let alice = Keyhive::<Sendable, _, _, _, _, _, _, _, _>::generate(
+        alice_signer.clone(),
+        MemoryCiphertextStore::<[u8; 32], Vec<u8>>::new(),
+        NoListener,
+        MemoryKeyline::new(),
+        keyhive_core::store::memory::MemoryKeyhiveStore::default(),
+        OsRng,
+    )
+    .await?;
+    let bob = Keyhive::<Sendable, _, _, _, _, _, _, _, _>::generate(
+        bob_signer,
+        MemoryCiphertextStore::<[u8; 32], Vec<u8>>::new(),
+        NoListener,
+        MemoryKeyline::new(),
+        keyhive_core::store::memory::MemoryKeyhiveStore::default(),
+        OsRng,
+    )
+    .await?;
+    let bob_prekey_op = bob.expand_prekeys().await?;
+    let bob_on_alice = IndividualState::new(KeyOp::Add(bob_prekey_op));
+    let bob_on_alice_id = bob_on_alice.id();
+    assert!(alice.register_individual(bob_on_alice).await);
+    let alice_on_bob = IndividualState::new(KeyOp::Add(alice.expand_prekeys().await?));
+    let alice_on_bob_id = alice_on_bob.id();
+    assert!(bob.register_individual(alice_on_bob).await);
+
+    let doc_id = alice
+        .generate_doc(vec![bob_on_alice_id.into()], nonempty![[0u8; 32]])
+        .await?;
+    let first = alice
+        .cgka_ops_for_doc(&doc_id)
+        .await
+        .ok_or("alice has the document")?
+        .into_iter()
+        .find(|op| op.payload().predecessors().is_empty())
+        .ok_or("alice's own root")?;
+
+    // Alice's second root: her self-add under another prekey, citing her founding delegation.
+    let doc_kl = Identifier::from(doc_id);
+    let alice_id = alice.active().id();
+    let founding: [u8; 32] = Keyline::<Sendable>::delegations_to(
+        alice.keyline(),
+        doc_kl,
+        Identifier::from(alice_id),
+    )
+    .await?
+    .value
+    .into_iter()
+    .find(|(_, (issuer, _))| *issuer == doc_kl)
+    .ok_or("alice holds a founding delegation")?
+    .0
+    .into();
+    let other_prekey = alice.expand_prekeys().await?;
+    let mut tree = keyhive_core::cgka::Cgka::new(
+        doc_id,
+        alice_id,
+        beekem::keys::ShareKeyMap::new(),
+        beekem::cgka::NoImplicitRemoves,
+    );
+    let divergent = tree
+        .add::<Sendable, _>(
+            alice_id,
+            other_prekey.payload().share_key,
+            Some(KeyOp::Add(other_prekey.clone()).to_key_proof()),
+            [CitationId(founding)].into(),
+            &alice_signer,
+        )
+        .await?
+        .ok_or("alice is not yet in this tree, so adding her yields an op")?;
+    assert_ne!(divergent.digest(), first.digest(), "the second root diverges");
+
+    // Bob learns the certificates, then the divergent root first, then Alice's history.
+    let without_cgka: HashMap<_, _> = alice
+        .events_for_agent(bob_on_alice_id)
+        .await?
+        .into_iter()
+        .filter(|(_, event)| !matches!(event, keyhive_core::event::Event::CgkaOperation(_)))
+        .collect();
+    bob.ingest_event_table(without_cgka).await?;
+    bob.receive_cgka_op(divergent.signed().as_ref().clone())
+        .await
+        .map_err(|e| format!("the named founder's divergent root is authorized: {e:?}"))?;
+    let only_cgka: HashMap<_, _> = alice
+        .events_for_agent(bob_on_alice_id)
+        .await?
+        .into_iter()
+        .filter(|(_, event)| matches!(event, keyhive_core::event::Event::CgkaOperation(_)))
+        .collect();
+    bob.ingest_event_table(only_cgka).await?;
+
+    // Alice holds her own history, then the divergent root.
+    alice
+        .receive_cgka_op(divergent.signed().as_ref().clone())
+        .await
+        .map_err(|e| format!("alice takes her own divergent root: {e:?}"))?;
+    bob.ingest_event_table(alice.events_for_agent(bob_on_alice_id).await?)
+        .await?;
+    alice
+        .ingest_event_table(bob.events_for_agent(alice_on_bob_id).await?)
+        .await?;
+
+    let on_alice = alice.get_document(doc_id).await.ok_or("alice knows it")?;
+    let on_bob = bob.get_document(doc_id).await.ok_or("bob knows it")?;
+    assert_eq!(
+        on_alice.cgka_members().await,
+        on_bob.cgka_members().await,
+        "both CGKA groups have the same members"
+    );
+    assert_eq!(
+        on_alice.cgka_ops_count().await,
+        on_bob.cgka_ops_count().await,
+        "both CGKA graphs hold the same operations"
+    );
+    assert!(
+        on_alice.cgka_ops_count().await.is_some_and(|n| n >= 2),
+        "both roots are in the graph"
+    );
+    Ok(first.digest().as_slice() < divergent.digest().as_slice())
+}
