@@ -509,52 +509,77 @@ where
         Individual::new(self.clone(), self.id())
     }
 
-    /// Generate a group: the active individual and `coparents` are its admins, by
-    /// root edges signed with a fresh key that is then discarded.
+    /// The roots of the convenience founding calls: the active individual and
+    /// each of `coparents`, all at `Power::Admin`. Pass the result, or any
+    /// other list, to a `*_with_roots` founding call to choose the roots
+    /// explicitly.
+    pub fn admin_roots(&self, coparents: Vec<Identifier>) -> Vec<(Identifier, Power)> {
+        std::iter::once(Identifier::from(self.id()))
+            .chain(coparents)
+            .map(|id| (id, Power::Admin))
+            .collect()
+    }
+
+    /// Generate a group whose admins are the active individual and
+    /// `coparents`: [`Self::generate_group_with_roots`] over
+    /// [`Self::admin_roots`].
     #[instrument(skip_all)]
     pub async fn generate_group(
         &self,
         coparents: Vec<Identifier>,
     ) -> Result<GroupId, GenerateGroupError<K::Error>> {
-        let (group_id, roots) = self
-            .found::<GenerateGroupError<K::Error>>(coparents, None)
+        self.generate_group_with_roots(self.admin_roots(coparents))
+            .await
+    }
+
+    /// Generate a group with exactly the given root edges, signed with a fresh
+    /// key that is then discarded. The active individual is a root only if
+    /// listed, so a group may be founded with a chosen admin who is not the
+    /// founder, or with none.
+    #[instrument(skip_all)]
+    pub async fn generate_group_with_roots(
+        &self,
+        roots: Vec<(Identifier, Power)>,
+    ) -> Result<GroupId, GenerateGroupError<K::Error>> {
+        let (group_id, edges) = self
+            .found::<GenerateGroupError<K::Error>>(&roots, None)
             .await?;
         let group_id = GroupId(group_id);
-        self.insert_certificates(&roots).await?;
+        self.insert_certificates(&edges).await?;
         Ok(group_id)
     }
 
-    /// A fresh subject's identifier, and root edges making the active individual
-    /// and `coparents` its admins, signed with its key, which is discarded.
+    /// A fresh subject's identifier, and one root edge per `(audience, power)`
+    /// in `roots`, signed with its key, which is discarded.
     ///
     /// The subject's key is `reserved` if given, else freshly generated.
     async fn found<
         E: From<NotFound> + From<KeylineStorageError<K::Error>> + From<CertificateError>,
     >(
         &self,
-        coparents: Vec<Identifier>,
+        roots: &[(Identifier, Power)],
         reserved: Option<ed25519_dalek::SigningKey>,
     ) -> Result<(Identifier, Vec<VerifiedCertificate<ContentHeads<T>>>), E> {
-        for id in &coparents {
+        for (id, _) in roots {
             if !self.has_agent(*id).await? {
                 return Err(NotFound::new(*id).into());
             }
         }
-        let creators = std::iter::once(Identifier::from(self.id())).chain(coparents);
-        let (roots, subject) = match reserved {
+        let roots = roots.iter().copied();
+        let (edges, subject) = match reserved {
             Some(key) => EphemeralSigner::with_signer_key(key, |subject, signer| {
-                root_edges(&*signer, subject, creators)
+                root_edges(&*signer, subject, roots)
             }),
             None => {
                 let mut csprng = self.csprng.lock().await;
                 EphemeralSigner::with_signer(&mut *csprng, |subject, signer| {
-                    root_edges(&*signer, subject, creators)
+                    root_edges(&*signer, subject, roots)
                 })
             }
         };
         Ok((
             subject,
-            roots?
+            edges?
                 .into_iter()
                 .map(|root| VerifiedCertificate::Delegation(Arc::new(root)))
                 .collect(),
@@ -1587,24 +1612,46 @@ where
         Ok(Verified::sign::<F, S>(value, &signer).await?)
     }
 
-    /// Generate a document: root edges as for a group, and a CGKA group
-    /// containing every reader they admit whose prekey operation this replica
-    /// has.
+    /// Generate a document admined by the active individual and `coparents`:
+    /// [`Self::generate_doc_with_roots`] over [`Self::admin_roots`].
     #[instrument(skip_all)]
     pub async fn generate_doc(
         &self,
         coparents: Vec<Identifier>,
         initial_content_heads: NonEmpty<T>,
     ) -> Result<DocumentId, GenerateDocError<K::Error>> {
-        let (doc_id, roots) = self
-            .found::<GenerateDocError<K::Error>>(coparents, None)
-            .await?;
-        self.generate_doc_from_roots(DocumentId(doc_id), roots, initial_content_heads)
+        self.generate_doc_with_roots(self.admin_roots(coparents), initial_content_heads)
             .await
     }
 
-    /// [`Self::generate_doc`] for a document whose identity was reserved ahead
-    /// of time: its id is the verifying key of `reserved_signer`.
+    /// Generate a document with exactly the given root edges, and a CGKA group
+    /// containing every reader they admit whose prekey operation this replica
+    /// has. The roots may be at any power: a document founded at `Edit` has
+    /// nobody holding `Admin` over it, so no root edge can ever be revoked.
+    ///
+    /// The active individual must be able to start the document's history, or
+    /// the call fails with [`GenerateDocError::OwnerCannotRead`] or
+    /// [`GenerateDocError::OwnerCannotStartHistory`]: it must read the
+    /// document, and be a root audience or an `Admin` of one, which is what
+    /// peers require of the first CGKA operation. It need not be listed in
+    /// `roots`: it may reach the document through certificates already in
+    /// this replica's store, such as a role it administers.
+    #[instrument(skip_all)]
+    pub async fn generate_doc_with_roots(
+        &self,
+        roots: Vec<(Identifier, Power)>,
+        initial_content_heads: NonEmpty<T>,
+    ) -> Result<DocumentId, GenerateDocError<K::Error>> {
+        let (doc_id, edges) = self
+            .found::<GenerateDocError<K::Error>>(&roots, None)
+            .await?;
+        self.generate_doc_from_roots(DocumentId(doc_id), edges, initial_content_heads)
+            .await
+    }
+
+    /// [`Self::generate_doc_with_roots`] for a document whose identity was
+    /// reserved ahead of time: its id is the verifying key of
+    /// `reserved_signer`.
     ///
     /// The caller must have durably kept the key between reserving the id and
     /// this call, so a crash in between does not strand the id. The key signs
@@ -1616,7 +1663,7 @@ where
     pub async fn generate_doc_with_reserved_signer(
         &self,
         reserved_signer: ed25519_dalek::SigningKey,
-        coparents: Vec<Identifier>,
+        roots: Vec<(Identifier, Power)>,
         initial_content_heads: NonEmpty<T>,
     ) -> Result<DocumentId, GenerateDocError<K::Error>> {
         let doc_id = DocumentId(Identifier::from(&reserved_signer));
@@ -1624,19 +1671,18 @@ where
         if self.has_document(doc_id).await {
             return Err(GenerateDocError::AlreadyExists(doc_id));
         }
-        let (doc_id, roots) = self
-            .found::<GenerateDocError<K::Error>>(coparents, Some(reserved_signer))
+        let (doc_id, edges) = self
+            .found::<GenerateDocError<K::Error>>(&roots, Some(reserved_signer))
             .await?;
-        self.generate_doc_from_roots(DocumentId(doc_id), roots, initial_content_heads)
+        self.generate_doc_from_roots(DocumentId(doc_id), edges, initial_content_heads)
             .await
     }
 
-    /// Found `doc_id` from the root edges that make the active individual and
-    /// the coparents its admins.
+    /// Found `doc_id` from its root edges.
     async fn generate_doc_from_roots(
         &self,
         doc_id: DocumentId,
-        roots: Vec<VerifiedCertificate<ContentHeads<T>>>,
+        edges: Vec<VerifiedCertificate<ContentHeads<T>>>,
         initial_content_heads: NonEmpty<T>,
     ) -> Result<DocumentId, GenerateDocError<K::Error>> {
         let mut fresh = Vec::new();
@@ -1646,7 +1692,7 @@ where
             self.generate_doc_locked(
                 &mut reconciled,
                 doc_id,
-                &roots,
+                &edges,
                 initial_content_heads,
                 &mut fresh,
                 &mut ops,
@@ -1663,7 +1709,7 @@ where
         result.map(|()| doc_id)
     }
 
-    /// [`Self::generate_doc`] with the insert lock held, so that a concurrent
+    /// [`Self::generate_doc_from_roots`] with the insert lock held, so that a concurrent
     /// write either reaches the new document's readers before it is founded or
     /// finds it among the held documents. Appends the root edges it inserts to
     /// `fresh` and the operations it stores to `ops`.
@@ -1671,12 +1717,12 @@ where
         &self,
         reconciled: &mut Option<Version>,
         doc_id: DocumentId,
-        roots: &[VerifiedCertificate<ContentHeads<T>>],
+        edges: &[VerifiedCertificate<ContentHeads<T>>],
         initial_content_heads: NonEmpty<T>,
         fresh: &mut Vec<VerifiedCertificate<ContentHeads<T>>>,
         ops: &mut Vec<Arc<Verified<CgkaOperation>>>,
     ) -> Result<(), GenerateDocError<K::Error>> {
-        *fresh = self.insert_fresh(reconciled, roots).await?;
+        *fresh = self.insert_fresh(reconciled, edges).await?;
 
         let doc_kl = Identifier::from(doc_id);
         let (signer, owner, owner_pk) = {
@@ -1706,6 +1752,36 @@ where
             .collect();
         if !readers.contains(&owner) {
             return Err(GenerateDocError::OwnerCannotRead);
+        }
+        // Peers authorize the first CGKA operation only if its signer is a root
+        // audience or an `Admin` of one (`cgka_op_is_authorized_over`), and the
+        // owner signs it. Founding with roots that leave the owner short of
+        // that would store a document its peers deny, so refuse it here.
+        let root_audiences: Vec<Identifier> = edges
+            .iter()
+            .filter_map(|edge| match edge {
+                VerifiedCertificate::Delegation(delegation) => Some(delegation.payload().audience),
+                _ => None,
+            })
+            .collect();
+        let owner_kl = Identifier::from(owner);
+        let mut starts_history = root_audiences.contains(&owner_kl);
+        if !starts_history {
+            let cited_set = cited.iter().copied().collect::<CitationSet>();
+            for audience in &root_audiences {
+                if self
+                    .members_over(&cited_set, *audience)
+                    .await?
+                    .get(&owner_kl)
+                    == Some(&Power::Admin)
+                {
+                    starts_history = true;
+                    break;
+                }
+            }
+        }
+        if !starts_history {
+            return Err(GenerateDocError::OwnerCannotStartHistory);
         }
         self.hydrate_missing_individuals(&readers).await?;
         let mut founders = Vec::with_capacity(readers.len());
@@ -3839,6 +3915,13 @@ where
         if !self.is_reader_over(&signing_set, doc, signer).await? {
             return Ok(Err(Denied));
         }
+        // The first operation fixes the key tree's genesis: its initial
+        // membership and its post-compromise-security root. So it is bound to
+        // the founding's named root audiences (at any power, `Edit` included, or
+        // an `Admin` of one), not to whoever has standing. That stops two
+        // members racing to mint divergent "first" operations, and stops a
+        // low-power member, or a stranger with later-acquired standing, from
+        // initialising the tree with a membership the founder never intended.
         if predecessors.is_empty() {
             let mut is_root_to_signer = root_audiences.contains(&signer);
             if !is_root_to_signer {

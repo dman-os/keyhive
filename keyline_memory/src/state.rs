@@ -304,7 +304,7 @@ impl<W> State<W> {
     pub fn closure(&self, subject: Identifier) -> Vec<Certificate<W>> {
         let evaluation = self.evaluation();
         let mut ids = Vec::new();
-        self.closure_ids(&evaluation, subject, &mut ids);
+        self.closure_ids(evaluation, subject, &mut ids);
         self.in_order(ids)
     }
 
@@ -313,7 +313,7 @@ impl<W> State<W> {
         let evaluation = self.evaluation();
         let mut ids = Vec::new();
         for subject in subjects {
-            self.closure_ids(&evaluation, *subject, &mut ids);
+            self.closure_ids(evaluation, *subject, &mut ids);
         }
         self.in_order(ids)
     }
