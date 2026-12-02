@@ -3915,6 +3915,13 @@ where
         if !self.is_reader_over(&signing_set, doc, signer).await? {
             return Ok(Err(Denied));
         }
+        // The first operation fixes the key tree's genesis: its initial
+        // membership and its post-compromise-security root. So it is bound to
+        // the founding's named root audiences (at any power, `Edit` included, or
+        // an `Admin` of one), not to whoever has standing. That stops two
+        // members racing to mint divergent "first" operations, and stops a
+        // low-power member, or a stranger with later-acquired standing, from
+        // initialising the tree with a membership the founder never intended.
         if predecessors.is_empty() {
             let mut is_root_to_signer = root_audiences.contains(&signer);
             if !is_root_to_signer {

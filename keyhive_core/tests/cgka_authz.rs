@@ -614,11 +614,22 @@ async fn an_operation_differing_from_one_in_the_graph_is_still_verified() -> Tes
 
 #[tokio::test]
 async fn only_a_root_edges_audience_can_start_a_documents_history() -> TestResult {
+    non_root_member_cannot_start_history(Power::Admin).await
+}
+
+/// A member below Admin is no likelier to start the history than an Admin
+/// who is not a root audience.
+#[tokio::test]
+async fn a_non_root_edit_member_cannot_start_a_documents_history() -> TestResult {
+    non_root_member_cannot_start_history(Power::Edit).await
+}
+
+async fn non_root_member_cannot_start_history(granted: Power) -> TestResult {
     let alice = make_simple_keyhive().await?;
     let bob = make_simple_keyhive().await?;
     let bob_id = learn(&alice, &bob).await;
     let doc_id = alice.generate_doc(vec![], nonempty![[0u8; 32]]).await?;
-    alice.add_member(bob_id, doc_id, Power::Admin).await?;
+    alice.add_member(bob_id, doc_id, granted).await?;
 
     // Bob cites his Admin grant, so he has standing, but no root edge points
     // to him or to a node he administers.

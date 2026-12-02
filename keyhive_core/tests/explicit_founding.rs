@@ -22,7 +22,7 @@ async fn learn(observer: &Hive, who: &Hive) -> Identifier {
 }
 
 #[tokio::test]
-async fn a_document_rooted_at_edit_has_no_admin_anywhere() -> TestResult {
+async fn a_document_rooted_at_edit_has_no_admin_anywhere() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     // The founder administers the role, so it reaches the document through the
     // role although it is not a root audience itself.
@@ -53,7 +53,7 @@ async fn a_document_rooted_at_edit_has_no_admin_anywhere() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_role_is_founded_with_the_admin_the_caller_names() -> TestResult {
+async fn a_role_is_founded_with_the_admin_the_caller_names() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     let bob = make_simple_keyhive().await?;
     let bob_id = learn(&alice, &bob).await;
@@ -74,7 +74,7 @@ async fn a_role_is_founded_with_the_admin_the_caller_names() -> TestResult {
 }
 
 #[tokio::test]
-async fn the_admin_roots_helper_reproduces_the_default_shape() -> TestResult {
+async fn the_admin_roots_helper_reproduces_the_default_shape() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     let team = alice.generate_group(vec![]).await?;
 
@@ -107,7 +107,7 @@ async fn the_admin_roots_helper_reproduces_the_default_shape() -> TestResult {
 /// A founder with no read power over the roots cannot found a document: the
 /// CGKA group needs its first member to hold the secret that starts it.
 #[tokio::test]
-async fn a_founder_who_cannot_read_the_roots_cannot_found_a_document() -> TestResult {
+async fn a_founder_who_cannot_read_the_roots_cannot_found_a_document() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     let bob = make_simple_keyhive().await?;
     let bob_id = learn(&alice, &bob).await;
@@ -130,7 +130,7 @@ async fn a_founder_who_cannot_read_the_roots_cannot_found_a_document() -> TestRe
 /// through a role it does not administer is refused rather than founding a
 /// document its peers would reject.
 #[tokio::test]
-async fn a_founder_who_cannot_start_the_history_is_refused() -> TestResult {
+async fn a_founder_who_cannot_start_the_history_is_refused() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     // Alice is the role's only root, at Edit: she reads through it, but does
     // not administer it.
@@ -149,7 +149,7 @@ async fn a_founder_who_cannot_start_the_history_is_refused() -> TestResult {
 }
 
 #[tokio::test]
-async fn the_founder_is_a_root_audience_only_if_listed() -> TestResult {
+async fn the_founder_is_a_root_audience_only_if_listed() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
     let doc = alice
         .generate_doc_with_roots(vec![(alice.id().into(), Edit)], nonempty![[0u8; 32]])
@@ -157,5 +157,37 @@ async fn the_founder_is_a_root_audience_only_if_listed() -> TestResult {
     let members = alice.reachable_members(doc).await?;
     assert_eq!(members.get(&alice.id().into()), Some(&Edit));
     assert_eq!(members.len(), 1);
+    Ok(())
+}
+
+/// The ADR 073 shape: a document rooted in a role at `Edit`, plus the founder
+/// as a root audience at `Edit`. Nobody holds Admin, and the founder starts
+/// the history as a root audience, whatever its power.
+#[tokio::test]
+async fn an_edit_root_audience_founds_a_document_nobody_administers() -> TestResult<()> {
+    let alice = make_simple_keyhive().await?;
+    let bob = make_simple_keyhive().await?;
+    let bob_id = learn(&alice, &bob).await;
+    let drawer = alice
+        .generate_group_with_roots(vec![(bob_id, Admin)])
+        .await?;
+
+    let doc = alice
+        .generate_doc_with_roots(
+            vec![(drawer.into(), Edit), (alice.id().into(), Edit)],
+            nonempty![[0u8; 32]],
+        )
+        .await?;
+
+    let members = alice.reachable_members(doc).await?;
+    assert_eq!(members.get(&alice.id().into()), Some(&Edit));
+    assert!(
+        members.values().all(|power| *power < Admin),
+        "nobody holds Admin over the document: {members:?}"
+    );
+    assert!(alice
+        .cgka_members_for(doc)
+        .await?
+        .is_some_and(|members| members.contains(&alice.id())));
     Ok(())
 }
