@@ -552,6 +552,29 @@ where
         Ok(group_id)
     }
 
+    /// [`Self::generate_group_with_roots`] for a group whose identity was
+    /// reserved ahead of time: its id is the verifying key of
+    /// `reserved_signer`, known before the group exists, so a caller can name
+    /// it in content written alongside the founding.
+    ///
+    /// The key signs the group's root edges and is then dropped, as a
+    /// generated one is. Ed25519 signatures are deterministic, so founding
+    /// again under the same key and roots signs the same edges, whose insert
+    /// changes nothing: a retry after a crash is the first attempt's group.
+    #[instrument(skip_all)]
+    pub async fn generate_group_with_reserved_signer(
+        &self,
+        reserved_signer: ed25519_dalek::SigningKey,
+        roots: Vec<(Identifier, Power)>,
+    ) -> Result<GroupId, GenerateGroupError<K::Error>> {
+        let (group_id, edges) = self
+            .found::<GenerateGroupError<K::Error>>(&roots, Some(reserved_signer))
+            .await?;
+        let group_id = GroupId(group_id);
+        self.insert_certificates(&edges).await?;
+        Ok(group_id)
+    }
+
     /// A fresh subject's identifier, and one root edge per `(audience, power)`
     /// in `roots`, signed with its key, which is discarded.
     ///
