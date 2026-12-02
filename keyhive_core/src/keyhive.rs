@@ -1403,6 +1403,7 @@ where
             *fresh = self.insert_fresh(reconciled, batch).await?;
             return Ok(());
         }
+        INSTR_RECONCILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // INSTR
         let docs: Vec<(DocumentId, Identifier, Arc<Mutex<DocumentState<T>>>)> = self
             .documents
             .lock()
@@ -1452,6 +1453,7 @@ where
         &self,
         doc: Identifier,
     ) -> Result<(Version, BTreeSet<IndividualId>), KeylineStorageError<K::Error>> {
+        INSTR_READERS_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // INSTR
         let answer = self
             .keyline()
             .members(doc)
@@ -5889,6 +5891,12 @@ fn individual_from_ops(ops: Vec<Arc<KeyOp>>) -> Option<IndividualState> {
 }
 
 /// Whether `cert` is a delegation of less than `Read` power.
+/// How many reconciliations (an insert that changes readers) this process ran. // INSTR
+pub static INSTR_RECONCILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // INSTR
+/// How many times a document's readers were read from Keyline for a reconciliation. // INSTR
+pub static INSTR_READERS_READS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0); // INSTR
+
 fn is_below_read_delegation<W>(cert: &VerifiedCertificate<W>) -> bool {
     matches!(cert, VerifiedCertificate::Delegation(d) if !d.payload().power.is_reader())
 }
