@@ -95,7 +95,10 @@ async fn the_admin_roots_helper_reproduces_the_default_shape() -> TestResult {
         alice.reachable_members(by_default).await?,
     );
     assert_eq!(
-        alice.reachable_members(by_default).await?.get(&alice.id().into()),
+        alice
+            .reachable_members(by_default)
+            .await?
+            .get(&alice.id().into()),
         Some(&Admin)
     );
     Ok(())

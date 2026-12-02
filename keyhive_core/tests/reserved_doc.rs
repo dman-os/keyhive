@@ -17,7 +17,11 @@ async fn a_reserved_identity_becomes_the_document_id() -> Result<()> {
     let reserved = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let expected = DocumentId::from(Identifier::from(&reserved));
     let doc = alice
-        .generate_doc_with_reserved_signer(reserved, alice.admin_roots(vec![team.into()]), nonempty![[7u8; 32]])
+        .generate_doc_with_reserved_signer(
+            reserved,
+            alice.admin_roots(vec![team.into()]),
+            nonempty![[7u8; 32]],
+        )
         .await?;
     assert_eq!(doc, expected, "the reserved key's identity is the id");
 
@@ -48,12 +52,20 @@ async fn founding_a_reserved_identity_twice_leaves_the_first_document_alone() ->
 
     let reserved = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let doc = alice
-        .generate_doc_with_reserved_signer(reserved.clone(), alice.admin_roots(vec![]), nonempty![[7u8; 32]])
+        .generate_doc_with_reserved_signer(
+            reserved.clone(),
+            alice.admin_roots(vec![]),
+            nonempty![[7u8; 32]],
+        )
         .await?;
     let members_before = alice.cgka_members_for(doc).await?;
 
     let again = alice
-        .generate_doc_with_reserved_signer(reserved, alice.admin_roots(vec![]), nonempty![[8u8; 32]])
+        .generate_doc_with_reserved_signer(
+            reserved,
+            alice.admin_roots(vec![]),
+            nonempty![[8u8; 32]],
+        )
         .await;
     assert!(
         matches!(again, Err(GenerateDocError::AlreadyExists(id)) if id == doc),
