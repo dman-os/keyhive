@@ -95,6 +95,9 @@ use thiserror::Error;
 use tracing::instrument;
 use zeroize::Zeroizing;
 
+/// A document's root edge as `(audience, power, founder claim)`.
+type RootEdge = (Identifier, Power, Option<Identifier>);
+
 /// The main object for a replica: a shared handle to its [`KeyhiveState`].
 ///
 /// Cloning one is a single reference count increment, whatever the store and
@@ -545,7 +548,7 @@ where
         roots: Vec<(Identifier, Power)>,
     ) -> Result<GroupId, GenerateGroupError<K::Error>> {
         let (group_id, edges) = self
-            .found::<GenerateGroupError<K::Error>>(&roots, None)
+            .found::<GenerateGroupError<K::Error>>(&roots, None, None)
             .await?;
         let group_id = GroupId(group_id);
         self.insert_certificates(&edges).await?;
@@ -568,7 +571,7 @@ where
         roots: Vec<(Identifier, Power)>,
     ) -> Result<GroupId, GenerateGroupError<K::Error>> {
         let (group_id, edges) = self
-            .found::<GenerateGroupError<K::Error>>(&roots, Some(reserved_signer))
+            .found::<GenerateGroupError<K::Error>>(&roots, Some(reserved_signer), None)
             .await?;
         let group_id = GroupId(group_id);
         self.insert_certificates(&edges).await?;
@@ -578,13 +581,16 @@ where
     /// A fresh subject's identifier, and one root edge per `(audience, power)`
     /// in `roots`, signed with its key, which is discarded.
     ///
-    /// The subject's key is `reserved` if given, else freshly generated.
+    /// The subject's key is `reserved` if given, else freshly generated. With a
+    /// `founder`, every root edge names it (signed by the subject's key), which
+    /// is how a document says who may start its history.
     async fn found<
         E: From<NotFound> + From<KeylineStorageError<K::Error>> + From<CertificateError>,
     >(
         &self,
         roots: &[(Identifier, Power)],
         reserved: Option<ed25519_dalek::SigningKey>,
+        founder: Option<Identifier>,
     ) -> Result<(Identifier, Vec<VerifiedCertificate<ContentHeads<T>>>), E> {
         for (id, _) in roots {
             if !self.has_agent(*id).await? {
@@ -594,12 +600,12 @@ where
         let roots = roots.iter().copied();
         let (edges, subject) = match reserved {
             Some(key) => EphemeralSigner::with_signer_key(key, |subject, signer| {
-                root_edges(&*signer, subject, roots)
+                root_edges(&*signer, subject, roots, founder)
             }),
             None => {
                 let mut csprng = self.csprng.lock().await;
                 EphemeralSigner::with_signer(&mut *csprng, |subject, signer| {
-                    root_edges(&*signer, subject, roots)
+                    root_edges(&*signer, subject, roots, founder)
                 })
             }
         };
@@ -687,6 +693,39 @@ where
     /// `resource`'s members over the certificates of `cited` this replica
     /// records, according to Keyline. It's cached by the subset and a
     /// [`KeylineImplicitRemovesProtocol`] reads the answer from the cache.
+    /// Whether `founder` may start a document's history under `roots` (its root
+    /// edges as `(audience, power, founder claim)`), judged over the certificate
+    /// set `set`: some root edge names it as the founder and it reaches that
+    /// edge's audience so that the edge's power, attenuated by its reach, is at
+    /// least `Edit`. The founder is a root audience itself (the edge power
+    /// stands) or a member of one (the lower of its membership and the edge).
+    /// A founder below `Edit` is refused, and a root edge naming another founder
+    /// never counts, so a member that is not the founder cannot start the tree.
+    async fn founder_starts_history(
+        &self,
+        set: &CitationSet,
+        founder: Identifier,
+        roots: &[RootEdge],
+    ) -> Result<bool, KeylineStorageError<K::Error>> {
+        for (audience, power, claimed) in roots {
+            if *claimed != Some(founder) {
+                continue;
+            }
+            let reach = if *audience == founder {
+                Some(*power)
+            } else {
+                self.members_over(set, *audience)
+                    .await?
+                    .get(&founder)
+                    .map(|reach| (*reach).min(*power))
+            };
+            if reach >= Some(Power::Edit) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn members_over<Ids: Sync>(
         &self,
         cited: &Ids,
@@ -1722,7 +1761,7 @@ where
         initial_content_heads: NonEmpty<T>,
     ) -> Result<DocumentId, GenerateDocError<K::Error>> {
         let (doc_id, edges) = self
-            .found::<GenerateDocError<K::Error>>(&roots, None)
+            .found::<GenerateDocError<K::Error>>(&roots, None, Some(self.active.id().into()))
             .await?;
         self.generate_doc_from_roots(DocumentId(doc_id), edges, initial_content_heads)
             .await
@@ -1751,7 +1790,7 @@ where
             return Err(GenerateDocError::AlreadyExists(doc_id));
         }
         let (doc_id, edges) = self
-            .found::<GenerateDocError<K::Error>>(&roots, Some(reserved_signer))
+            .found::<GenerateDocError<K::Error>>(&roots, Some(reserved_signer), Some(self.active.id().into()))
             .await?;
         self.generate_doc_from_roots(DocumentId(doc_id), edges, initial_content_heads)
             .await
@@ -1832,34 +1871,27 @@ where
         if !readers.contains(&owner) {
             return Err(GenerateDocError::OwnerCannotRead);
         }
-        // Peers authorize the first CGKA operation only if its signer is a root
-        // audience or an `Admin` of one (`cgka_op_is_authorized_over`), and the
-        // owner signs it. Founding with roots that leave the owner short of
-        // that would store a document its peers deny, so refuse it here.
-        let root_audiences: Vec<Identifier> = edges
+        // Peers authorize the first CGKA operation only if its signer is the
+        // founder the root edges name and the founder reaches a root audience
+        // at `Edit` or above in the certificates the operation cites
+        // (`cgka_op_is_authorized_over`), and the owner signs it. Founding
+        // with roots that leave the owner short of that would store a document
+        // its peers deny, so refuse it here.
+        let roots: Vec<RootEdge> = edges
             .iter()
             .filter_map(|edge| match edge {
-                VerifiedCertificate::Delegation(delegation) => Some(delegation.payload().audience),
+                VerifiedCertificate::Delegation(delegation) => {
+                    let d = delegation.payload();
+                    Some((d.audience, d.power, d.founder))
+                }
                 _ => None,
             })
             .collect();
-        let owner_kl = Identifier::from(owner);
-        let mut starts_history = root_audiences.contains(&owner_kl);
-        if !starts_history {
-            let cited_set = cited.iter().copied().collect::<CitationSet>();
-            for audience in &root_audiences {
-                if self
-                    .members_over(&cited_set, *audience)
-                    .await?
-                    .get(&owner_kl)
-                    == Some(&Power::Admin)
-                {
-                    starts_history = true;
-                    break;
-                }
-            }
-        }
-        if !starts_history {
+        let cited_set = cited.iter().copied().collect::<CitationSet>();
+        if !self
+            .founder_starts_history(&cited_set, Identifier::from(owner), &roots)
+            .await?
+        {
             return Err(GenerateDocError::OwnerCannotStartHistory);
         }
         self.hydrate_missing_individuals(&readers).await?;
@@ -4060,9 +4092,9 @@ where
     /// * Its signer has `Read` or higher in its signing set (i.e., the predecessor
     ///   set plus the delegations it cites). The revocations it cites are left
     ///   out, so a member can cite the revocation of their own access.
-    /// * An operation with no predecessors cites a root certificate of the
-    ///   document whose audience is its signer or a node its signer has
-    ///   `Admin` over in its signing set.
+    /// * An operation with no predecessors is signed by the founder its cited
+    ///   root edges name, who reaches a root audience at `Edit` or above in
+    ///   its signing set (see `founder_starts_history`).
     /// * An add's `key_proof` is a prekey operation, signed by the added
     ///   member, whose key is the add's, and the added member has `Read` or
     ///   higher in the add's certificate set.
@@ -4109,11 +4141,11 @@ where
                     .filter(|c| citations.delegation(c).is_some())
                     .copied(),
             );
-            let root_audiences: Vec<Identifier> = cited
+            let root_audiences: Vec<RootEdge> = cited
                 .iter()
                 .filter_map(|c| citations.delegation(c))
                 .filter(|(issuer, d)| *issuer == doc && d.subject == doc)
-                .map(|(_, d)| d.audience)
+                .map(|(_, d)| (d.audience, d.power, d.founder))
                 .collect();
             (signing_set, root_audiences)
         };
@@ -4122,25 +4154,20 @@ where
         }
         // The first operation fixes the key tree's genesis: its initial
         // membership and its post-compromise-security root. So it is bound to
-        // the founding's named root audiences (at any power, `Edit` included, or
-        // an `Admin` of one), not to whoever has standing. That stops two
+        // the founder the founding names in its root edges (a claim signed by
+        // the document's own key), not to whoever has standing, and the founder
+        // must reach a root audience at `Edit` or above in the certificates the
+        // operation cites, so a later revocation of the founder does not
+        // invalidate a genesis it was entitled to. That stops two
         // members racing to mint divergent "first" operations, and stops a
         // low-power member, or a stranger with later-acquired standing, from
         // initialising the tree with a membership the founder never intended.
-        if predecessors.is_empty() {
-            let mut is_root_to_signer = root_audiences.contains(&signer);
-            if !is_root_to_signer {
-                for audience in &root_audiences {
-                    let over = self.members_over(&signing_set, *audience).await?;
-                    if over.get(&signer) == Some(&Power::Admin) {
-                        is_root_to_signer = true;
-                        break;
-                    }
-                }
-            }
-            if !is_root_to_signer {
-                return Ok(Err(Denied));
-            }
+        if predecessors.is_empty()
+            && !self
+                .founder_starts_history(&signing_set, signer, &root_audiences)
+                .await?
+        {
+            return Ok(Err(Denied));
         }
 
         match &op.change {

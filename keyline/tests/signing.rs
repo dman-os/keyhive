@@ -486,3 +486,34 @@ fn signature_for_another_kind_fails() {
     let signed = Signed::<Delegation>::new(id(1), encoded, signature);
     assert_eq!(signed.verify().unwrap_err(), VerifyError::BadSignature);
 }
+
+/// A founder claim on a root edge is signed by the subject's own key: changing it after
+/// signing, or claiming it under another key, fails verification, so nobody can name a
+/// founder the document's key did not.
+#[test]
+fn a_forged_founder_claim_fails_the_subjects_signature() {
+    let subject_key = signing_key(1);
+    let subject = Identifier::from(&subject_key);
+    let claimed = Delegation::new(id(2), subject, Power::Edit).founded_by(id(4));
+    let signed = signed_by(&claimed, &subject_key);
+    signed.clone().verify().expect("the subject's own claim verifies");
+
+    // the claim swapped after signing
+    let forged = Signed::new(
+        signed.issuer(),
+        claimed.founded_by(id(5)).encode(),
+        *signed.signature(),
+    );
+    assert!(forged.verify().is_err(), "the swapped founder claim is signed by no one");
+
+    // a claim added to an edge that did not carry one
+    let plain = signed_by(&Delegation::new(id(2), subject, Power::Edit), &subject_key);
+    let added = Signed::new(
+        plain.issuer(),
+        Delegation::new(id(2), subject, Power::Edit)
+            .founded_by(id(4))
+            .encode(),
+        *plain.signature(),
+    );
+    assert!(added.verify().is_err(), "a claim cannot be added to a signed edge");
+}

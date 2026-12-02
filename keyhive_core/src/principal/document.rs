@@ -685,10 +685,10 @@ pub enum GenerateDocError<E: core::error::Error + 'static> {
     #[error("the document's owner is not one of its readers")]
     OwnerCannotRead,
 
-    /// The founder reads the document but is not one of its root audiences
-    /// (at any power) nor an `Admin` of one, so peers would deny the first
-    /// CGKA operation it signs.
-    #[error("the document's owner is neither a root audience nor an admin of one")]
+    /// The founder reads the document but does not reach a root audience at
+    /// `Edit` or above (through a root edge of at least that power), so peers
+    /// would deny the first CGKA operation it signs.
+    #[error("the document's owner does not reach a root audience at Edit or above")]
     OwnerCannotStartHistory,
 
     #[error("no secret key for the prekey the document's owner is added with")]

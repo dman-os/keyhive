@@ -31,12 +31,16 @@ pub(crate) fn root_edges<I: IntoIterator<Item = (Identifier, Power)>>(
     signer: &dyn SyncSignerBasic,
     subject: Identifier,
     roots: I,
+    founder: Option<Identifier>,
 ) -> Result<Vec<Verified<Delegation>>, CertificateError> {
     let signer = Ephemeral { signer, subject };
     roots
         .into_iter()
         .map(|(audience, power)| {
-            let edge = Delegation::new(audience, subject, power);
+            let mut edge = Delegation::new(audience, subject, power);
+            if let Some(founder) = founder {
+                edge = edge.founded_by(founder);
+            }
             Ok(Verified::sign_sync(&edge, &signer)?)
         })
         .collect()
@@ -364,7 +368,7 @@ mod tests {
         let roots: Vec<(Identifier, Power)> = [([2; 32], Power::Admin), ([3; 32], Power::Edit)]
             .map(|(seed, power)| (Identifier::from(&SigningKey::from_bytes(&seed)), power))
             .into();
-        let edges = root_edges(&subject, Identifier::from(&subject), roots.clone())
+        let edges = root_edges(&subject, Identifier::from(&subject), roots.clone(), None)
             .expect("valid keys sign");
 
         let subject_id = Identifier::from(&subject);

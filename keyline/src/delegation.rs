@@ -2,7 +2,6 @@
 
 use crate::{power::Power, revocation::RevocationId};
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use keyhive_codec::{
     error::DecodeError,
     traits::{Decode, Encode},
@@ -51,6 +50,13 @@ pub struct Delegation {
 
     /// The revocation this delegation is re-issued past. Ignored by evaluation.
     pub citation: Option<Digest<RevocationId>>,
+
+    /// The founder a root edge names: the key whose first CGKA operation starts the
+    /// subject's history. Only a root edge (issued by the subject, about itself) is read for
+    /// it, and the claim is signed by the subject's own key, so it cannot be forged; it grants
+    /// the founder nothing. Absent on every other delegation, whose encoding it leaves
+    /// untouched.
+    pub founder: Option<Identifier>,
 }
 
 impl Delegation {
@@ -62,6 +68,15 @@ impl Delegation {
             subject,
             power,
             citation: None,
+            founder: None,
+        }
+    }
+
+    /// This root edge names `founder` as the key that starts the subject's history.
+    pub fn founded_by(self, founder: Identifier) -> Self {
+        Delegation {
+            founder: Some(founder),
+            ..self
         }
     }
 
@@ -79,29 +94,31 @@ impl Kinded for Delegation {
     const VERSION: u8 = 0;
 }
 
-// Fixed-width layout: audience ‖ subject ‖ power ‖ citation_tag ‖ citation?
+// Layout: audience ‖ subject ‖ power ‖ flags ‖ citation? ‖ founder?
 // Placeholder until the bespoke codec lands; see design/keyline/implementation.md.
+//
+// `flags` is `0` (neither), `1` (a citation), `2` (a founder) or `3` (both). A delegation with
+// no founder encodes as it did before the founder existed, so its digest is unchanged.
 
-/// Encoded length without `citation`.
+/// Encoded length with neither optional field.
 const BASE_LEN: usize = Identifier::LEN * 2 + 1 + 1;
 
-/// Encoded length with `citation`.
-const CITATION_LEN: usize = BASE_LEN + Digest::<RevocationId>::LEN;
-
-const CITATION_ABSENT: u8 = 0;
-const CITATION_PRESENT: u8 = 1;
+const HAS_CITATION: u8 = 1;
+const HAS_FOUNDER: u8 = 2;
 
 impl Encode for Delegation {
     fn encode_into(&self, out: &mut Vec<u8>) {
         self.audience.encode_into(out);
         self.subject.encode_into(out);
         self.power.encode_into(out);
-        match &self.citation {
-            None => out.push(CITATION_ABSENT),
-            Some(citation) => {
-                out.push(CITATION_PRESENT);
-                out.extend_from_slice(citation.as_slice());
-            }
+        let flags = if self.citation.is_some() { HAS_CITATION } else { 0 }
+            | if self.founder.is_some() { HAS_FOUNDER } else { 0 };
+        out.push(flags);
+        if let Some(citation) = &self.citation {
+            out.extend_from_slice(citation.as_slice());
+        }
+        if let Some(founder) = &self.founder {
+            founder.encode_into(out);
         }
     }
 }
@@ -117,31 +134,43 @@ impl Decode for Delegation {
         let subject = Identifier::decode_field(&ids[Identifier::LEN..], "subject")?;
         let power = Power::decode(&rest[..1])?;
 
-        let citation = match rest[1] {
-            CITATION_ABSENT => {
-                if bytes.len() != BASE_LEN {
-                    return Err(DecodeError::TrailingBytes);
-                }
-                None
+        let flags = rest[1];
+        if flags & !(HAS_CITATION | HAS_FOUNDER) != 0 {
+            return Err(DecodeError::InvalidTag(flags));
+        }
+        let mut tail = &rest[2..];
+        let citation = if flags & HAS_CITATION != 0 {
+            if tail.len() < Digest::<RevocationId>::LEN {
+                return Err(DecodeError::UnexpectedEnd);
             }
-            CITATION_PRESENT => match bytes.len().cmp(&CITATION_LEN) {
-                Ordering::Less => return Err(DecodeError::UnexpectedEnd),
-                Ordering::Greater => return Err(DecodeError::TrailingBytes),
-                Ordering::Equal => {
-                    let raw: [u8; Digest::<RevocationId>::LEN] = rest[2..]
-                        .try_into()
-                        .expect("exactly CITATION_LEN bytes leaves a digest after the tags");
-                    Some(Digest::from(raw))
-                }
-            },
-            other => return Err(DecodeError::InvalidTag(other)),
+            let (raw, after) = tail.split_at(Digest::<RevocationId>::LEN);
+            tail = after;
+            let raw: [u8; Digest::<RevocationId>::LEN] =
+                raw.try_into().expect("split at the digest's length");
+            Some(Digest::from(raw))
+        } else {
+            None
         };
+        let founder = if flags & HAS_FOUNDER != 0 {
+            if tail.len() < Identifier::LEN {
+                return Err(DecodeError::UnexpectedEnd);
+            }
+            let (raw, after) = tail.split_at(Identifier::LEN);
+            tail = after;
+            Some(Identifier::decode_field(raw, "founder")?)
+        } else {
+            None
+        };
+        if !tail.is_empty() {
+            return Err(DecodeError::TrailingBytes);
+        }
 
         Ok(Delegation {
             audience,
             subject,
             power,
             citation,
+            founder,
         })
     }
 }
@@ -155,6 +184,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Delegation {
             subject: u.arbitrary()?,
             power: u.arbitrary()?,
             citation: citation.map(Digest::from),
+            founder: u.arbitrary()?,
         })
     }
 }
@@ -185,8 +215,29 @@ mod tests {
         assert_eq!(d.encode().len(), BASE_LEN);
         assert_eq!(
             d.reissue(Digest::from([0u8; 32])).encode().len(),
-            CITATION_LEN
+            BASE_LEN + Digest::<RevocationId>::LEN
         );
+        let founded = d.founded_by(id(4));
+        assert_eq!(founded.encode().len(), BASE_LEN + Identifier::LEN);
+        assert_eq!(
+            founded.reissue(Digest::from([0u8; 32])).encode().len(),
+            BASE_LEN + Digest::<RevocationId>::LEN + Identifier::LEN
+        );
+    }
+
+    /// A delegation with no founder encodes as it did before the field existed, and a founder
+    /// changes the digest: a founded root edge is a different statement.
+    #[test]
+    fn a_founder_is_part_of_the_statement() {
+        let d = Delegation::new(id(2), id(3), Power::Edit);
+        let founded = d.founded_by(id(4));
+        assert_ne!(
+            Digest::of(&id(3), &d.encode()),
+            Digest::of(&id(3), &founded.encode())
+        );
+        assert_eq!(Delegation::decode(founded.encode().as_bytes()), Ok(founded));
+        let both = founded.reissue(Digest::from([6u8; 32]));
+        assert_eq!(Delegation::decode(both.encode().as_bytes()), Ok(both));
     }
 
     #[test]
@@ -199,10 +250,10 @@ mod tests {
         assert_eq!(Delegation::decode(&bytes), Err(DecodeError::TrailingBytes));
         bytes.pop();
 
-        // bad citation tag
+        // bad flags
         let last = bytes.len() - 1;
-        bytes[last] = 2;
-        assert_eq!(Delegation::decode(&bytes), Err(DecodeError::InvalidTag(2)));
+        bytes[last] = 4;
+        assert_eq!(Delegation::decode(&bytes), Err(DecodeError::InvalidTag(4)));
 
         // bad power tag
         bytes[last] = 0;

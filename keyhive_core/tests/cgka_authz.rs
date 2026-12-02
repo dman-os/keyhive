@@ -690,8 +690,10 @@ async fn root_add_of(
     Ok(signer.sign_cgka_op(op).await?)
 }
 
+/// Only the founder the root edges name starts the history: an Admin of a root audience
+/// is no likelier to than a reader, because neither is named.
 #[tokio::test]
-async fn a_root_op_may_be_signed_by_an_admin_of_a_root_audience_but_not_a_reader() -> TestResult {
+async fn a_root_op_is_refused_to_everyone_but_the_named_founder() -> TestResult {
     let dave = make_simple_keyhive().await?;
     let eve = make_simple_keyhive().await?;
     let (alice, group_id, doc_id) =
@@ -699,26 +701,10 @@ async fn a_root_op_may_be_signed_by_an_admin_of_a_root_audience_but_not_a_reader
 
     let by_dave = root_add_of(&alice, group_id, doc_id, &dave).await?;
     let result = alice.receive_cgka_op(by_dave).await;
-    assert!(result.is_ok(), "{result:?}");
+    assert!(is_denied(&result), "{result:?}");
     let by_eve = root_add_of(&alice, group_id, doc_id, &eve).await?;
     let result = alice.receive_cgka_op(by_eve).await;
     assert!(is_denied(&result), "{result:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_root_add_by_a_revoked_root_admin_is_removed_when_it_merges() -> TestResult {
-    let dave = make_simple_keyhive().await?;
-    let (alice, group_id, doc_id) = doc_rooted_at_a_group(&[(&dave, Power::Admin)]).await?;
-    let late = root_add_of(&alice, group_id, doc_id, &dave).await?;
-    alice.revoke_member(dave.id(), false, group_id).await?;
-
-    // A root op is evaluated over its own citations, so leaving out the
-    // revocation lets Dave start a history after he was revoked. Merging it
-    // with Alice's history, which cites the revocation, removes him.
-    let result = alice.receive_cgka_op(late).await;
-    assert!(result.is_ok(), "{result:?}");
-    assert!(!cgka_members(&alice, doc_id).await.contains(&dave.id()));
     Ok(())
 }
 

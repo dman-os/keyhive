@@ -410,11 +410,18 @@ async fn own_cgka_graph_converges_with_creators_ops(bob_sorts_first: bool) -> Te
             .await?
             .ok_or("bob is not yet in his own CGKA group, so adding him yields an op")?;
 
-        // His add is authorized by his founding delegation, so it makes the
-        // document known to him.
-        bob.receive_cgka_op(bob_add.signed().as_ref().clone())
-            .await?;
-        assert!(bob.get_document(doc_id).await.is_some());
+        // Bob is a co-founder holding a founding delegation, but the root edges
+        // name Alice as the founder, so only she starts the history: his root
+        // is refused and the document stays unknown to him.
+        let result = bob.receive_cgka_op(bob_add.signed().as_ref().clone()).await;
+        assert!(
+            matches!(
+                result,
+                Err(keyhive_core::keyhive::ReceiveCgkaOpError::UnauthorizedCgkaOp(_))
+            ),
+            "{result:?}"
+        );
+        assert!(bob.get_document(doc_id).await.is_none());
     }
 
     // Now Alice sends her CGKA ops to Bob, starting with her add of herself

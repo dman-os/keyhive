@@ -9,7 +9,7 @@ use keyhive_core::{
     test_utils::{make_simple_keyhive, Hive, TestResult},
 };
 use keyhive_crypto::identifier::Identifier;
-use keyline::power::Power::{Admin, Edit};
+use keyline::power::Power::{Admin, Edit, Read};
 use nonempty::nonempty;
 
 /// Make `who` known to `observer`, so it can be named as a root.
@@ -125,25 +125,52 @@ async fn a_founder_who_cannot_read_the_roots_cannot_found_a_document() -> TestRe
     Ok(())
 }
 
-/// Peers deny a first CGKA operation whose signer is neither a root audience
-/// nor an Admin of one, so a founder that only reaches the document at Edit
-/// through a role it does not administer is refused rather than founding a
-/// document its peers would reject.
+/// A founder that reaches the document at Edit through a role it does not
+/// administer starts the history: the root edges name it as the founder, and it
+/// reaches a root audience at Edit.
 #[tokio::test]
-async fn a_founder_who_cannot_start_the_history_is_refused() -> TestResult<()> {
+async fn a_founder_who_reaches_a_root_audience_at_edit_starts_the_history() -> TestResult<()> {
     let alice = make_simple_keyhive().await?;
-    // Alice is the role's only root, at Edit: she reads through it, but does
-    // not administer it.
+    // Alice is the role's only root, at Edit: she reads and writes through it,
+    // but does not administer it.
     let role = alice
         .generate_group_with_roots(vec![(alice.id().into(), Edit)])
         .await?;
 
-    let result = alice
+    let doc = alice
         .generate_doc_with_roots(vec![(role.into(), Edit)], nonempty![[0u8; 32]])
+        .await?;
+    assert!(alice
+        .cgka_members_for(doc)
+        .await?
+        .is_some_and(|members| members.contains(&alice.id())));
+    Ok(())
+}
+
+/// A founder whose reach of the roots is below Edit is refused rather than
+/// founding a document its peers would reject: whether it only reads through
+/// the role, or the root edge itself is below Edit.
+#[tokio::test]
+async fn a_founder_below_edit_is_refused() -> TestResult<()> {
+    let alice = make_simple_keyhive().await?;
+    let reads_only = alice
+        .generate_group_with_roots(vec![(alice.id().into(), Read)])
+        .await?;
+    let result = alice
+        .generate_doc_with_roots(vec![(reads_only.into(), Edit)], nonempty![[0u8; 32]])
         .await;
     assert!(
         matches!(result, Err(GenerateDocError::OwnerCannotStartHistory)),
-        "{result:?}"
+        "a founder that reaches the role at Read: {result:?}"
+    );
+
+    let administered = alice.generate_group(vec![]).await?;
+    let result = alice
+        .generate_doc_with_roots(vec![(administered.into(), Read)], nonempty![[0u8; 32]])
+        .await;
+    assert!(
+        matches!(result, Err(GenerateDocError::OwnerCannotStartHistory)),
+        "a root edge at Read: {result:?}"
     );
     Ok(())
 }
