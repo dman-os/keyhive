@@ -1093,12 +1093,7 @@ where
                 ImpliedCgkaOpsOutcome::Success
             });
         }
-        let to_add: Vec<_> = readers
-            .iter()
-            .map(|id| IndividualId::from(*id))
-            .filter(|reader| !members.contains(reader))
-            .collect();
-        self.hydrate_missing_individuals(&to_add).await?;
+        let addable = self.addable_readers(doc_id, &readers, &members).await?;
         let mut stale = false;
         if triggers_removes {
             // The remove may cite this replica's own revocation.
@@ -1110,13 +1105,7 @@ where
                 .await?;
             fresh.push(Arc::new(remove_op));
         }
-        for reader in readers.iter().map(|id| IndividualId::from(*id)) {
-            if members.contains(&reader) {
-                continue;
-            }
-            let Some((prekey, key_proof)) = self.addable_key(reader, doc_id).await else {
-                continue;
-            };
+        for (reader, prekey, key_proof) in addable {
             if std::mem::take(&mut stale) {
                 NextCitations {
                     cited,
@@ -1142,6 +1131,68 @@ where
             fresh.extend(made.into_iter().map(Arc::new));
         }
         Ok(ImpliedCgkaOpsOutcome::Success)
+    }
+
+    /// The readers of `doc_id` (by the certificates of this replica) that
+    /// are not CGKA members and that this replica can add, each with the
+    /// prekey it would add them under and that prekey's proof. A reader whose
+    /// prekeys this replica does not hold is left out. Loads the prekeys of
+    /// the missing members first.
+    ///
+    /// [`Self::issue_implied_cgka_ops`] adds exactly these, and
+    /// [`Self::implied_cgka_adds`] answers with them, so what a write would add
+    /// and what a caller expects it to add cannot differ.
+    async fn addable_readers(
+        &self,
+        doc_id: DocumentId,
+        readers: &BTreeSet<Identifier>,
+        members: &BTreeSet<IndividualId>,
+    ) -> Result<Vec<(IndividualId, ShareKey, Vec<u8>)>, HydrateError> {
+        let missing: Vec<_> = readers
+            .iter()
+            .map(|id| IndividualId::from(*id))
+            .filter(|reader| !members.contains(reader))
+            .collect();
+        self.hydrate_missing_individuals(&missing).await?;
+        let mut addable = Vec::with_capacity(missing.len());
+        for reader in missing {
+            if let Some((prekey, key_proof)) = self.addable_key(reader, doc_id).await {
+                addable.push((reader, prekey, key_proof));
+            }
+        }
+        Ok(addable)
+    }
+
+    /// The members a write to `doc_id` would add to its CGKA group first
+    /// ([`Self::reconcile_before_writing`]): its readers who are not yet
+    /// members and whose prekeys this replica holds. Empty if this replica
+    /// holds no such document, may not sign operations for it (it lacks `Read`
+    /// in its signing set) or has nothing to add.
+    ///
+    /// A caller that writes to make these adds happen (a checkpoint) can ask
+    /// again after the write and expect none: the write adds the same set.
+    /// Changes no state beyond loading prekeys.
+    pub async fn implied_cgka_adds(
+        &self,
+        doc_id: DocumentId,
+    ) -> Result<Vec<IndividualId>, CgkaSyncError<K::Error>> {
+        let doc = Identifier::from(doc_id);
+        let Some(state) = self.document_state(doc_id).await else {
+            return Ok(Vec::new());
+        };
+        let members = self.cgka_group_members(doc, &state).await?;
+        let NextCitations {
+            readers, may_sign, ..
+        } = self.next_citations(doc, &state).await?;
+        if !may_sign {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .addable_readers(doc_id, &readers, &members)
+            .await?
+            .into_iter()
+            .map(|(reader, ..)| reader)
+            .collect())
     }
 
     /// The prekey `reader` would be added to `doc_id` with, and the encoded
