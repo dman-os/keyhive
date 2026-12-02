@@ -1155,3 +1155,83 @@ async fn adding_a_reader_to_each_document_issues_cgka_ops_for_every_one() -> Res
     assert_eq!(touched, BTreeSet::from([a.into(), b.into()]));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_membership_batch_adds_and_revokes_in_one_reconciliation() -> Result<()> {
+    use keyhive_core::update::MembershipChange;
+    let mut ctx = TestContext::new().await;
+    let alice = ctx.individual("alice").await?;
+    let bob = ctx.individual("bob").await?;
+    let carol = ctx.individual("carol").await?;
+    let dave = ctx.individual("dave").await?;
+    let a = ctx.doc(&alice, "a").await?;
+    let b = ctx.doc(&alice, "b").await?;
+    alice.add_member(dave.id(), a, Read).await?;
+
+    let update = alice
+        .apply_membership_batch(&[
+            MembershipChange::Add {
+                to_add: bob.id().into(),
+                resource: a.into(),
+                can: Read,
+            },
+            MembershipChange::Add {
+                to_add: carol.id().into(),
+                resource: b.into(),
+                can: Edit,
+            },
+            MembershipChange::Revoke {
+                to_revoke: dave.id().into(),
+                resource: a.into(),
+                retain_all_other_members: true,
+            },
+        ])
+        .await
+        .expect("the batch applies");
+
+    assert_eq!(alice.access_for_doc(bob.id(), a).await?, Some(Read));
+    assert_eq!(alice.access_for_doc(carol.id(), b).await?, Some(Edit));
+    assert_eq!(alice.access_for_doc(dave.id(), a).await?, None);
+    assert_eq!(update.delegations.len(), 2);
+    assert_eq!(update.revocations.len(), 1);
+    let touched: BTreeSet<TreeId> = update
+        .cgka_ops
+        .iter()
+        .map(|op| *op.payload().doc_id())
+        .collect();
+    assert_eq!(touched, BTreeSet::from([a.into(), b.into()]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_membership_batch_with_a_refused_change_inserts_nothing() -> Result<()> {
+    use keyhive_core::update::{MembershipBatchError, MembershipChange};
+    let mut ctx = TestContext::new().await;
+    let alice = ctx.individual("alice").await?;
+    let bob = ctx.individual("bob").await?;
+    let carol = ctx.individual("carol").await?;
+    let mine = ctx.doc(&alice, "mine").await?;
+
+    let result = alice
+        .apply_membership_batch(&[
+            MembershipChange::Add {
+                to_add: bob.id().into(),
+                resource: mine.into(),
+                can: Read,
+            },
+            // carol was never a member
+            MembershipChange::Revoke {
+                to_revoke: carol.id().into(),
+                resource: mine.into(),
+                retain_all_other_members: false,
+            },
+        ])
+        .await;
+
+    assert!(
+        matches!(result, Err(MembershipBatchError::Revoke { at: 1, .. })),
+        "the second change is the one refused"
+    );
+    assert_eq!(alice.access_for_doc(bob.id(), mine).await?, None);
+    Ok(())
+}

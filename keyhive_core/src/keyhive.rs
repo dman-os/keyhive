@@ -39,7 +39,10 @@ use crate::{
         fork::ForkAsync,
         merge::{Merge, MergeAsync},
     },
-    update::{AddMemberUpdate, AddMembersUpdate, RevokeMemberUpdate},
+    update::{
+        AddMemberUpdate, AddMembersUpdate, MembershipBatchError, MembershipBatchUpdate,
+        MembershipChange, RevokeMemberUpdate,
+    },
     util::content_addressed_map::CaMap,
 };
 use beekem::{
@@ -1979,12 +1982,7 @@ where
         can: Power,
     ) -> Result<AddMemberUpdate, AddMemberError<K::Error>> {
         let resource = resource.into();
-
-        let to_add = to_add.into();
-        if !self.has_agent(to_add).await? {
-            return Err(NotFound::new(to_add).into());
-        }
-        let delegation = self.sign_delegation(to_add, resource, can).await?;
+        let delegation = self.prepare_add(to_add.into(), resource, can).await?;
 
         let cgka_ops = self
             .insert_and_reconcile::<AddMemberError<K::Error>>(
@@ -1997,6 +1995,101 @@ where
             delegation,
             cgka_ops,
         })
+    }
+
+    /// The checks and the signature of [`Self::add_member`], without inserting.
+    async fn prepare_add(
+        &self,
+        to_add: Identifier,
+        resource: MemberedId,
+        can: Power,
+    ) -> Result<Arc<Verified<Delegation>>, AddMemberError<K::Error>> {
+        if !self.has_agent(to_add).await? {
+            return Err(NotFound::new(to_add).into());
+        }
+        self.sign_delegation(to_add, resource, can).await
+    }
+
+    /// Apply `changes` as one batch: every change is checked and signed
+    /// against the Keyline state as it is now, then all of the certificates
+    /// are inserted and reconciled once, so the readers of the local
+    /// documents are compared once for the whole batch and not once per
+    /// change ([`Self::add_member_to_each`] is the one-audience form of the
+    /// same). One change refused refuses the batch, with nothing inserted,
+    /// and the error names the change's index.
+    ///
+    /// The changes do not see one another: a change is judged by what the
+    /// writer holds before the batch, so it cannot rely on a grant made
+    /// earlier in the same batch, and a revocation reads the delegations
+    /// that exist now. (Found a group first, then batch the changes that
+    /// name it.)
+    pub async fn apply_membership_batch(
+        &self,
+        changes: &[MembershipChange],
+    ) -> Result<MembershipBatchUpdate<T>, MembershipBatchError<K::Error>> {
+        let mut batch = Vec::new();
+        let mut subjects = Vec::new();
+        let mut update = MembershipBatchUpdate {
+            delegations: Vec::new(),
+            revocations: Vec::new(),
+            redelegations: Vec::new(),
+            cgka_ops: Vec::new(),
+        };
+        // a revocation's watermark is a read of every held document, and is the same for every
+        // revocation about one resource
+        let mut watermarks = BTreeMap::new();
+        for (at, change) in changes.iter().enumerate() {
+            let resource = match *change {
+                MembershipChange::Add {
+                    to_add,
+                    resource,
+                    can,
+                } => {
+                    let delegation = self
+                        .prepare_add(to_add, resource, can)
+                        .await
+                        .map_err(|error| MembershipBatchError::Add { at, error })?;
+                    batch.push(VerifiedCertificate::Delegation(delegation.dupe()));
+                    update.delegations.push(delegation);
+                    resource
+                }
+                MembershipChange::Revoke {
+                    to_revoke,
+                    resource,
+                    retain_all_other_members,
+                } => {
+                    let (revoked, adopted) = self
+                        .prepare_revoke(
+                            to_revoke,
+                            retain_all_other_members,
+                            resource,
+                            &mut watermarks,
+                        )
+                        .await
+                        .map_err(|error| MembershipBatchError::Revoke { at, error })?;
+                    batch.extend(
+                        revoked
+                            .iter()
+                            .map(|r| VerifiedCertificate::Revocation(r.dupe())),
+                    );
+                    batch.extend(
+                        adopted
+                            .iter()
+                            .map(|d| VerifiedCertificate::Delegation(d.dupe())),
+                    );
+                    update.revocations.extend(revoked);
+                    update.redelegations.extend(adopted);
+                    resource
+                }
+            };
+            subjects.push(Identifier::from(resource));
+        }
+        subjects.sort();
+        subjects.dedup();
+        update.cgka_ops = self
+            .insert_and_reconcile::<MembershipBatchError<K::Error>>(&batch, &subjects)
+            .await?;
+        Ok(update)
     }
 
     /// Sign a delegation of `can` on `resource` to `to_add`, after checking
@@ -2045,8 +2138,56 @@ where
         retain_all_other_members: bool,
         resource: impl Into<MemberedId>,
     ) -> Result<RevokeMemberUpdate<T>, RevokeMemberError<K::Error>> {
-        let to_revoke = to_revoke.into();
         let resource = resource.into();
+        let (revocations, redelegations) = self
+            .prepare_revoke(
+                to_revoke.into(),
+                retain_all_other_members,
+                resource,
+                &mut BTreeMap::new(),
+            )
+            .await?;
+        // One batch, so no query sees the members cut off before adoption.
+        let batch: Vec<VerifiedCertificate<ContentHeads<T>>> = revocations
+            .iter()
+            .map(|r| VerifiedCertificate::Revocation(r.dupe()))
+            .chain(
+                redelegations
+                    .iter()
+                    .map(|d| VerifiedCertificate::Delegation(d.dupe())),
+            )
+            .collect();
+        let cgka_ops = self
+            .insert_and_reconcile::<RevokeMemberError<K::Error>>(
+                &batch,
+                &[Identifier::from(resource)],
+            )
+            .await?;
+
+        Ok(RevokeMemberUpdate {
+            revocations,
+            redelegations,
+            cgka_ops,
+        })
+    }
+
+    /// The checks and the signatures of [`Self::revoke_member`], without inserting: the
+    /// revocations and the adoption's redelegations. `watermarks` holds the content watermark
+    /// read for each resource so far, which a batch of revocations about one resource reads once.
+    #[allow(clippy::type_complexity)]
+    async fn prepare_revoke(
+        &self,
+        to_revoke: Identifier,
+        retain_all_other_members: bool,
+        resource: MemberedId,
+        watermarks: &mut BTreeMap<Identifier, BTreeMap<Identifier, ContentHeads<T>>>,
+    ) -> Result<
+        (
+            Vec<Arc<Verified<Revocation<ContentHeads<T>>>>>,
+            Vec<Arc<Verified<Delegation>>>,
+        ),
+        RevokeMemberError<K::Error>,
+    > {
         self.ensure_known::<RevokeMemberError<K::Error>>(resource)
             .await?;
         let issuer = Identifier::from(self.id());
@@ -2088,10 +2229,16 @@ where
         } else {
             Vec::new()
         };
-
         // The watermark reads the heads of the documents the member stands over.
-        self.hydrate_affected(&[subject]).await?;
-        let retain = self.content_watermark(subject).await?;
+        let retain = match watermarks.get(&subject) {
+            Some(retain) => retain.clone(),
+            None => {
+                self.hydrate_affected(&[subject]).await?;
+                let retain = self.content_watermark(subject).await?;
+                watermarks.insert(subject, retain.clone());
+                retain
+            }
+        };
         let mut revocations = Vec::with_capacity(revocable.len());
         for digest in revocable {
             let revocation: Revocation<ContentHeads<T>> =
@@ -2103,25 +2250,7 @@ where
             redelegations.push(Arc::new(self.sign_certificate(adoption).await?));
         }
 
-        // One batch, so no query sees the members cut off before adoption.
-        let batch: Vec<VerifiedCertificate<ContentHeads<T>>> = revocations
-            .iter()
-            .map(|r| VerifiedCertificate::Revocation(r.dupe()))
-            .chain(
-                redelegations
-                    .iter()
-                    .map(|d| VerifiedCertificate::Delegation(d.dupe())),
-            )
-            .collect();
-        let cgka_ops = self
-            .insert_and_reconcile::<RevokeMemberError<K::Error>>(&batch, &[subject])
-            .await?;
-
-        Ok(RevokeMemberUpdate {
-            revocations,
-            redelegations,
-            cgka_ops,
-        })
+        Ok((revocations, redelegations))
     }
 
     /// Whether this replica knows `id`: an individual (including itself), a
